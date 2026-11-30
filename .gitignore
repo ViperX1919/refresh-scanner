@@ -3,3 +3,5 @@ node_modules/
 dist/
 data/
 app/src-tauri/gen/
+# Where this PC keeps its npm cache.
+app/.npmrc

@@ -1,92 +1,128 @@
 # Refresh
 
-A clean memory scanner for solo and offline games, built around finding pointers.
-User mode only: no kernel driver, no code injected into the game.
+**Find a pointer that survives restarts in a few minutes, without saving or comparing a single scan file.**
 
-## Status
+Refresh is a clean memory scanner for solo and offline Windows games. Right-click
+a value, restart the game, and click the number that moves when you do. That is
+the whole pointer workflow.
 
-| Step | State |
-|---|---|
-| Scanner, address list, edit and freeze | done |
-| Pointer finder | done, not yet tried on a real game |
-| Hex viewer | next |
-| Unity / IL2CPP helper | planned |
-| "What writes this" debugger | planned |
+![The pointer finder after a restart: the value that moved is highlighted](docs/pointer-finder.png)
 
-## Run
+*160,013 possible pointers, and one thing to do: press **This is it** on the value
+that follows you. (Shown against the included test program.)*
 
-    target\release\refresh.exe
+## Why
 
-## Finding a pointer
+A value you find in a scan usually moves the next time the game starts. The fix is
+a *pointer*: a path from a fixed place in the game to your value. Finding a good
+one normally means saving pointer scans, naming files, restarting, rescanning and
+comparing them by hand.
 
-A saved address stops working when the game restarts. A pointer does not.
+Refresh does that bookkeeping for you:
 
-1. Find the value, then right-click it (in the results or the saved list) and
-   choose **Find a stable pointer**. The search starts straight away.
-2. Close and reopen the game. Refresh reconnects by itself, and the header shows
+- **No files to name or keep track of.** Every search is saved per game on its own.
+- **It reconnects by itself** when you restart the game.
+- **You answer one question:** which of these values is yours?
+- **It tells you the next step** at every stage, and how proven the pointer is.
+- **It saves backups**, so one pointer going wrong gets outvoted by the others.
+
+## Find a pointer
+
+1. Scan for your value as usual, then right-click it and choose
+   **Find a stable pointer**. The search starts straight away, and usually takes
+   well under a minute.
+2. Close the game and open it again. Refresh reconnects, and the header shows
    **Check pointer**.
-3. Move around. In the list of values, the one that changes lights up: press
-   **This is it**. The saved value now uses the best pointer, with up to four
-   backups that outvote it if it breaks.
-4. Do one more restart to be sure. "Solid" means it survived two.
+3. Move around. The value that changes lights up: press **This is it**. Your saved
+   value now uses the pointer.
+4. Restart once more. After two restarts it is marked **Solid**, and you are done.
 
-**Pick a pointer** lists the ones left, best first (game code, fewest jumps,
-smallest offsets), with the recommended one ticked. **Add to list** saves your
-choice as a value of its own.
+Also:
 
-X usually sits just before Y, so one pointer gives both: press **Add X too** in
-the finder, or right-click a saved value and choose **Add the value just before**
-(or **after**).
+- **Pick a pointer** lists the ones left, best first (game code, fewest jumps,
+  smallest offsets), with the recommended one already ticked.
+- **Add X too:** X usually sits just before Y, so one pointer gives you both.
+- **Value not listed?** Find it with a normal scan, right-click it and choose
+  **This is <name> (finish pointer)**.
+- **Picked the wrong one?** **Undo last check** takes it back.
 
-If the value is not in that list, find it with a normal scan, right-click it and
-choose **This is <name> (finish pointer)**. **Undo last check** takes back a wrong
-choice. Leaving and rejoining a match also narrows the search, but only a restart
-proves a pointer.
+Leaving and rejoining a level narrows the search a little, but only restarting
+the game proves a pointer.
 
-There is nothing to name or save. Each search is kept with the game's saved list
-and removed when you remove the value.
+## Everything else
 
-## Using it
+![The scanner, with the scan trail on the left and saved values on the right](docs/scanner.png)
 
-* **Auto scan:** pick X or Y position, press Start, switch to the game. Hold the
-  movement keys for increased or decreased and let go for unchanged.
-  Tick "Walk for me" to have the app press the keys in short alternating steps.
-* **Hotkeys:** F6 increased, F7 decreased, F8 unchanged, F9 changed. Rebindable.
-* **Saved list:** drag results in. Shift or Ctrl click to select several; a new
-  value, group or freeze applies to all of them. Delete removes them.
-* Ctrl+C copies the selected rows and Ctrl+V adds them to the saved list again,
-  even if already there. Text copied from elsewhere is written as the value of
-  the selected rows. Right-click for the same actions.
-* **Keybinds** (header, or right-click an address): hold a key in the game to
-  raise or lower saved values, or press one to set them. Keys come in groups with
-  a toggle key. They work only while the game is focused, the game still receives
-  them, and every group starts off.
-* Right-click scan results and choose **Ignore** (or press Del) to drop them until
-  the next new scan. Clicking any empty space unselects; in the
-  saved list, clicking one selected row switches to just that one.
-* Click a column header to sort. **Clean list** removes results outside a range.
-* A warning triangle marks a value far from the others.
+- **Scanning:** 1, 2, 4 and 8 byte numbers, float, double, text and byte patterns;
+  exact, between, unknown, changed, unchanged, increased and decreased.
+- **Auto scan:** for positions, just play. Hold the movement keys and it scans for
+  increased and decreased; let go and it scans for unchanged. It can even walk for
+  you.
+- **Clean list:** cut out junk and anything outside a range. Right-click to ignore
+  individual results.
+- **Saved list:** edit many values at once, freeze them, group them, copy and
+  paste them.
+- **Keybinds:** hold a key in the game to raise or lower saved values (move left
+  and right with A and D, for instance), with a key that switches the set on and
+  off.
+- **Hotkeys:** F6 increased, F7 decreased, F8 unchanged, F9 changed. Rebindable.
+
+## Solo and offline games only
+
+Refresh is meant for single-player and offline play. It works entirely in user
+mode: **no kernel driver, no code injected into the game, and no attempt to hide
+from anti-cheat.** Do not use it in online games: it is unfair to other players,
+likely against the game's terms, and can get your account banned.
+
+## Build it
+
+There is no download yet, so build from source. You need Windows 10 or 11,
+[Rust](https://rustup.rs) (MSVC toolchain), [Node.js](https://nodejs.org) and the
+WebView2 runtime (already part of Windows 11).
+
+```powershell
+git clone https://github.com/ViperX1919/refresh-scanner
+cd refresh-scanner/app
+npm install
+npm run tauri build
+```
+
+The program is then at `target\release\refresh.exe`. If a game runs as
+administrator, run Refresh as administrator too. It has been built and tested with
+64-bit programs.
+
+Your saved lists and pointer searches stay in a `data` folder inside the project
+(or beside the exe if you move it).
 
 ## Develop
 
-Needs Rust (MSVC), Node and WebView2.
+```powershell
+cd app
+npm run tauri dev                 # run with live reload
+```
 
-    cd app
-    npm install
-    npm run tauri dev          # run with live reload
-    npm run tauri build        # release exe in target\release
+```powershell
+cargo build -p testbed            # a small fake game the tests use
+cargo test -p engine
+# the pointer finder against a 1.1 GB testbed
+cargo build --release -p testbed
+cargo test --release -p engine --test testbed -- --ignored --nocapture
+```
 
-    cargo build -p testbed     # fake game used by the tests
-    cargo test
-    # the pointer finder against a 1.1 GB testbed
-    cargo test --release -p engine --test testbed -- --ignored --nocapture
+| Folder | What is in it |
+|---|---|
+| `crates/engine` | Scanner, pointer finder, saved list, keybinds (Rust) |
+| `app` | The window (Tauri 2 and Svelte 5) |
+| `crates/testbed` | The fake game: `testbed.exe 1100` carries 1100 MB of linked objects, and it accepts `move 1 0`, `health 50`, `gold 10`, `respawn` and `exit` |
 
-`target\debug\testbed.exe` can also be run by hand to try the app against it.
-`testbed.exe 1100` makes it carry that many MB of linked objects.
-It accepts `move 1 0`, `health 50`, `gold 10`, `respawn` and `exit`.
+## Roadmap
 
-## Where things are stored
+- Hex memory viewer
+- Unity / IL2CPP helper (class and field names for addresses)
+- "What writes to this address?"
 
-Saved address lists (`data\games\<exe>\table.json`), pointer searches
-(`pointer-<n>.json` beside them) and temporary scan files (`data\scans`) stay in
-the project folder.
+## Credits
+
+The idea of a cleaner, more modern scanner was inspired by
+[CrxMem](https://github.com/ZxPwdz/CrxMem). Refresh shares no code with it or with
+Cheat Engine.
