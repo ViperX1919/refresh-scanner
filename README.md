@@ -126,3 +126,8 @@ cargo test --release -p engine --test testbed -- --ignored --nocapture
 The idea of a cleaner, more modern scanner was inspired by
 [CrxMem](https://github.com/ZxPwdz/CrxMem). Refresh shares no code with it or with
 Cheat Engine.
+
+## Licence
+
+Free to copy, change and use, including in your own projects, as long as you give
+credit: keep the copyright notice naming ViperX1919. See [LICENSE](LICENSE) (MIT).
