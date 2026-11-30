@@ -1,98 +1,126 @@
+/* Night orienteering map: forest-dark ground, magenta course overprint for
+   actions and progress, yellow for selection and live keys, water blue for
+   frozen values, brown contour lines. See DESIGN.md. */
 :root {
-  --bg: #0f131a;
-  --panel: #171b22;
-  --raised: #1f252e;
-  --line: #2a313c;
-  --text: #d7dde6;
-  --dim: #828d9c;
-  --accent: #58a6ff;
-  --accent-text: #08111f;
-  --good: #3fb950;
-  --bad: #f85149;
-  --warn: #d29922;
+  --ground: #12211b;
+  --deep: #0b1611;
+  --panel: #0e1b15;
+  --raised: #1a2e24;
+  --line: #2c4437;
+  --line-strong: #4a6355;
+  --text: #e9efe2;
+  --dim: #9fb3a4;
+  --course: #e45cc0;
+  --course-hover: #ee7ccd;
+  --on-course: #1c0716;
+  --live: #f2c33a;
+  --on-live: #191606;
+  --water: #7fd0f5;
+  --contour: #b97a3e;
+  --good: #8ad46f;
+  --bad: #ff8575;
+  --warn: var(--live);
+
+  /* DIN lettering, as on map legends; ships with Windows. */
+  --ui: Bahnschrift, 'Segoe UI', system-ui, sans-serif;
   --mono: Consolas, 'Cascadia Mono', monospace;
+
   color-scheme: dark;
-  font: 13px/1.4 'Segoe UI', system-ui, sans-serif;
+  font: 14px/1.4 var(--ui);
+  font-variant-numeric: tabular-nums;
 }
 
 * { box-sizing: border-box; }
 
 html, body, #app { height: 100%; margin: 0; }
 
-body { background: var(--bg); color: var(--text); overflow: hidden; user-select: none; }
+body { background: var(--ground); color: var(--text); overflow: hidden; user-select: none; }
+
+::selection { background: var(--course); color: var(--on-course); }
+input { caret-color: var(--course); }
+
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 
 button, input, select { font: inherit; color: inherit; }
 
 button {
-  background: var(--raised);
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  padding: 6px 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  padding: 6px 13px;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 0.12s ease-out, border-color 0.12s ease-out;
 }
-button:hover:not(:disabled) { border-color: var(--accent); }
+button:hover:not(:disabled) { background: var(--raised); border-color: var(--dim); }
 button:disabled { opacity: 0.4; cursor: default; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
-button.ghost { background: transparent; border-color: transparent; padding: 2px 6px; color: var(--dim); }
-button.ghost:hover:not(:disabled) { color: var(--bad); border-color: transparent; }
+button.primary { background: var(--course); border-color: var(--course); color: var(--on-course); font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--course-hover); border-color: var(--course-hover); }
+button.ghost { border-color: transparent; padding: 3px 6px; color: var(--dim); }
+button.ghost:hover:not(:disabled) { color: var(--text); background: var(--raised); border-color: transparent; }
+button.danger:hover:not(:disabled) { color: var(--bad); }
 
 input:not([type='checkbox']), select {
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  padding: 6px 8px;
+  background: var(--deep);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  padding: 6px 9px;
   min-width: 0;
 }
-input:focus, select:focus, button:focus-visible { outline: 1px solid var(--accent); border-color: var(--accent); }
-input[type='checkbox'] { accent-color: var(--accent); margin: 0; }
+input::placeholder { color: var(--dim); }
+:focus-visible { outline: 2px solid var(--live); outline-offset: 1px; }
+input[type='checkbox'] { accent-color: var(--course); margin: 0; width: 15px; height: 15px; }
 
-.panel {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  min-width: 0;
-}
-.panel-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  color: var(--dim);
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
+h2 { margin: 0; font-size: 17px; font-weight: 700; }
+
+.panel { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.panel-head { display: flex; align-items: center; gap: 10px; min-height: 32px; padding-bottom: 8px; color: var(--dim); }
 .spacer { flex: 1; }
 
 .table-wrap {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  margin: 0 8px;
-  background: var(--bg);
+  background: color-mix(in srgb, var(--panel) 94%, transparent);
   border: 1px solid var(--line);
-  border-radius: 6px;
 }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 th {
   position: sticky;
   top: 0;
-  background: var(--raised);
+  z-index: 1;
+  background: var(--panel);
   color: var(--dim);
   font-weight: 600;
   text-align: left;
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--line);
+  padding: 6px 10px;
+  /* A contour line under the headings. */
+  box-shadow: 0 2px 0 var(--contour);
 }
-td { padding: 3px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-tbody tr:hover { background: #ffffff0a; }
-tbody tr.selected { background: #58a6ff2b; }
-.mono { font-family: var(--mono); font-size: 12px; }
+td { padding: 5px 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+tbody tr:hover { background: var(--raised); }
+tbody tr.selected { background: var(--live); color: var(--on-live); }
+tbody tr.selected td, tbody tr.selected td * { color: var(--on-live); }
+
+.mono { font-family: var(--mono); font-size: 13px; }
 .static { color: var(--good); }
 .changed { color: var(--bad); }
 .dim { color: var(--dim); }
-.empty { padding: 24px; text-align: center; color: var(--dim); }
+.empty { padding: 28px 24px; text-align: center; color: var(--dim); }
+.check { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+
+.backdrop { position: fixed; inset: 0; background: #050b08c4; display: grid; place-items: center; z-index: 10; }
+.dialog {
+  background: var(--ground);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  box-shadow: 0 18px 50px #000a;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

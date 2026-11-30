@@ -1,8 +1,9 @@
 //! Scanner tests against the real testbed process.
 
 use engine::auto::{AutoScan, Direction, Movement, Outcome};
-use engine::table::{Location, Table};
-use engine::{Compare, Process, Progress, ScanOptions, Scanner, ValueType};
+use engine::pointer::Job;
+use engine::table::{Entry, Location, Table};
+use engine::{Compare, Process, Progress, ScanOptions, Scanner, SortBy, ValueType};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -17,6 +18,11 @@ struct Testbed {
 
 impl Testbed {
     fn start() -> Self {
+        Self::with_ballast(0)
+    }
+
+    /// A testbed carrying this many MB of linked objects.
+    fn with_ballast(megabytes: usize) -> Self {
         // CARGO_TARGET_TMPDIR is target/tmp.
         let profile = if cfg!(debug_assertions) {
             "debug"
@@ -30,6 +36,7 @@ impl Testbed {
             .join("testbed.exe");
         assert!(path.exists(), "build it first: cargo build -p testbed");
         let mut child = Command::new(path)
+            .arg(megabytes.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -101,6 +108,15 @@ fn addresses(scanner: &Scanner) -> Vec<u64> {
         .iter()
         .map(|h| h.address)
         .collect()
+}
+
+/// Looks through every result, however many there are.
+fn addresses_contain(scanner: &Scanner, address: u64) -> bool {
+    scanner
+        .hits(0, scanner.count() as usize)
+        .unwrap()
+        .iter()
+        .any(|h| h.address == address)
 }
 
 fn exact(v: &str) -> Compare {
@@ -249,6 +265,7 @@ fn settled(direction: Direction, epoch: u64) -> Movement {
         direction,
         epoch,
         since: std::time::Instant::now() - std::time::Duration::from_secs(1),
+        released: None,
     }
 }
 
@@ -291,6 +308,32 @@ fn auto_scan_follows_movement_and_keeps_the_real_address() {
 }
 
 #[test]
+fn auto_scan_counts_a_short_step_once_released() {
+    let mut bed = Testbed::start();
+    let process = bed.attach();
+    let x = bed.address("player") + 0x20;
+    let mut scan = first(&process, ValueType::F32, Compare::Unknown);
+    let mut auto = AutoScan::default();
+    let progress = Progress::default();
+    let mut step =
+        |scan: &mut Scanner, m: Movement| auto.step(scan, &process, &progress, || m).unwrap();
+
+    assert_eq!(
+        step(&mut scan, settled(Direction::Idle, 1)),
+        Outcome::Refreshed
+    );
+    // Pressed and released between two passes.
+    bed.send("move 1 0");
+    let mut after = settled(Direction::Idle, 3);
+    after.released = Some(Direction::Up);
+    assert_eq!(
+        step(&mut scan, after),
+        Outcome::Narrowed(Compare::Increased)
+    );
+    assert!(addresses_contain(&scan, x));
+}
+
+#[test]
 fn auto_scan_throws_away_interrupted_passes() {
     let bed = Testbed::start();
     let process = bed.attach();
@@ -306,4 +349,464 @@ fn auto_scan_throws_away_interrupted_passes() {
         .unwrap();
     assert_eq!(outcome, Outcome::Interrupted);
     assert_eq!(scan.count(), count);
+}
+
+fn clean(min: &str, max: &str, zeros: bool) -> Compare {
+    Compare::Clean {
+        min: min.into(),
+        max: max.into(),
+        junk: true,
+        zeros,
+    }
+}
+
+#[test]
+fn clean_drops_junk_without_moving_the_baseline() {
+    let mut bed = Testbed::start();
+    let process = bed.attach();
+    let x = bed.address("player") + 0x20;
+    let mut scan = first(&process, ValueType::F32, Compare::Unknown);
+    let everything = scan.count();
+
+    // The value changes before cleaning; cleaning must not notice.
+    bed.send("move 5 0");
+    next(&mut scan, &process, clean("-1000", "1000", true));
+    assert!(scan.count() < everything / 2);
+    assert!(addresses_contain(&scan, x));
+    // Still compared with the value from before the move.
+    next(&mut scan, &process, Compare::Increased);
+    assert!(addresses_contain(&scan, x));
+
+    // One-sided limits work too.
+    next(&mut scan, &process, clean("", "17", false));
+    assert!(!addresses_contain(&scan, x), "17.5 is above the limit");
+}
+
+#[test]
+fn results_sort_by_value() {
+    let mut bed = Testbed::start();
+    let process = bed.attach();
+    bed.send("health 600");
+    let between = Compare::Between {
+        min: "500".into(),
+        max: "6000".into(),
+    };
+    let scan = first(&process, ValueType::I32, between);
+    for descending in [false, true] {
+        let hits = scan.sorted(&process, SortBy::Previous, descending).unwrap();
+        assert_eq!(hits.len() as u64, scan.count());
+        let values: Vec<i32> = hits
+            .iter()
+            .map(|h| i32::from_le_bytes(h.previous[..4].try_into().unwrap()))
+            .collect();
+        assert!(values.windows(2).all(|w| if descending {
+            w[0] >= w[1]
+        } else {
+            w[0] <= w[1]
+        }));
+    }
+}
+
+#[test]
+fn keybinds_move_saved_values_while_held() {
+    use engine::binds::{Action, Bind, BoundKey, Group, Runner};
+    use std::collections::HashMap;
+
+    let game = Testbed::start();
+    let process = Process::open(game.child.id()).unwrap();
+    let modules = process.modules().unwrap();
+    let player = game.address("player");
+
+    let mut table = Table::default();
+    let mut add = |address, value_type, length| {
+        table.add(Entry {
+            id: 0,
+            name: String::new(),
+            group: String::new(),
+            location: Location::Absolute {
+                address,
+                session: process.session,
+            },
+            value_type,
+            length,
+            backups: Vec::new(),
+        })
+    };
+    let x = add(player + 0x20, ValueType::F32, 4);
+    let health = add(player + 0x28, ValueType::I32, 4);
+
+    const A: u16 = 0x41;
+    const D: u16 = 0x44;
+    const E: u16 = 0x45;
+    const F: u16 = 0x46;
+    let key = |vk| {
+        Some(BoundKey {
+            vk,
+            label: String::new(),
+        })
+    };
+    let bind = |vk, action, amount: &str, target| Bind {
+        key: key(vk),
+        action,
+        amount: amount.into(),
+        targets: vec![target],
+    };
+    table.set_groups(vec![Group {
+        id: 0,
+        name: "Fly".into(),
+        toggle: key(E),
+        binds: vec![
+            bind(D, Action::Increase, "10", x),
+            bind(A, Action::Decrease, "10", x),
+            bind(D, Action::Increase, "3", health),
+            bind(F, Action::Set, "500", health),
+        ],
+    }]);
+    let group = table.groups[0].id;
+    assert!(group > health);
+
+    let mut runner = Runner::default();
+    let mut frozen = HashMap::new();
+    let read_x = || {
+        f32::from_le_bytes(
+            process
+                .read_bytes(player + 0x20, 4)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+    };
+    let read_health = || {
+        i32::from_le_bytes(
+            process
+                .read_bytes(player + 0x28, 4)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+    };
+    let tick = |runner: &mut Runner, frozen: &mut HashMap<u64, Vec<u8>>, down: &[u16]| {
+        runner.tick(&process, &modules, &table, frozen, 0.1, |vk| {
+            down.contains(&vk)
+        })
+    };
+    let (start_x, start_health) = (read_x(), read_health());
+
+    // Off: keys do nothing.
+    assert!(!tick(&mut runner, &mut frozen, &[D]));
+    assert_eq!(read_x(), start_x);
+
+    // The toggle flips once per press, not for as long as it is held.
+    assert!(tick(&mut runner, &mut frozen, &[E]));
+    assert!(!tick(&mut runner, &mut frozen, &[E]));
+    assert_eq!(runner.on(), vec![group]);
+
+    // 10 per second for 1 second, and 3 per second on a whole number.
+    for _ in 0..10 {
+        tick(&mut runner, &mut frozen, &[D]);
+    }
+    assert!((read_x() - start_x - 10.0).abs() < 0.01);
+    assert!((read_health() - start_health - 3).abs() <= 1);
+    for _ in 0..10 {
+        tick(&mut runner, &mut frozen, &[A]);
+    }
+    assert!((read_x() - start_x).abs() < 0.01);
+
+    // Set happens on the press only.
+    tick(&mut runner, &mut frozen, &[F]);
+    assert_eq!(read_health(), 500);
+    process.write(player + 0x28, &7i32.to_le_bytes()).unwrap();
+    tick(&mut runner, &mut frozen, &[F]);
+    assert_eq!(read_health(), 7);
+
+    // A frozen value moves the point it is held at.
+    frozen.insert(x, start_x.to_le_bytes().to_vec());
+    process.write(player + 0x20, &999f32.to_le_bytes()).unwrap();
+    tick(&mut runner, &mut frozen, &[D]);
+    assert!((read_x() - start_x - 1.0).abs() < 0.01);
+    assert_eq!(frozen[&x], read_x().to_le_bytes());
+
+    // Switched off again.
+    assert!(tick(&mut runner, &mut frozen, &[E]));
+    assert!(runner.on().is_empty());
+    let still = read_x();
+    tick(&mut runner, &mut frozen, &[D]);
+    assert_eq!(read_x(), still);
+
+    // Removing an entry takes it out of the keybinds.
+    table.remove(&[x]);
+    assert!(table.groups[0].binds[0].targets.is_empty());
+    assert_eq!(table.groups[0].binds[2].targets, vec![health]);
+}
+
+fn module_base(process: &Process, name: &str) -> u64 {
+    process
+        .modules()
+        .unwrap()
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(name))
+        .unwrap()
+        .base
+}
+
+/// The chain the testbed really has: static -> world +0x18 -> player +0x20.
+fn real_chain(game: &Testbed, process: &Process) -> Location {
+    Location::Pointer {
+        module: "testbed.exe".into(),
+        offset: game.address("static") - module_base(process, "testbed.exe"),
+        offsets: vec![0x18, 0x20],
+    }
+}
+
+#[test]
+fn pointer_finder_survives_restarts() {
+    let first_run = Testbed::start();
+    let process = first_run.attach();
+    let target = first_run.address("player") + 0x20;
+    let original = Location::Absolute {
+        address: target,
+        session: process.session,
+    };
+    let mut table = Table::default();
+    let id = table.add(Entry {
+        id: 0,
+        name: "Player X".into(),
+        group: String::new(),
+        location: original.clone(),
+        value_type: ValueType::F32,
+        length: 4,
+        backups: Vec::new(),
+    });
+
+    let started = std::time::Instant::now();
+    let mut job = Job::search(
+        &process,
+        original.clone(),
+        target,
+        &Progress::default(),
+        |_| {},
+    )
+    .unwrap();
+    println!(
+        "{} pointers in {:.1}s",
+        job.len(),
+        started.elapsed().as_secs_f32()
+    );
+    let real = real_chain(&first_run, &process);
+    assert!(!job.best().is_empty());
+    // Nothing is proven yet, so the saved address is left alone.
+    job.apply(table.get_mut(id).unwrap());
+    assert_eq!(table.get(id).unwrap().location, original);
+    // Every candidate leads to the target before anything changes.
+    let now = job.clusters(&process, 4, 10).unwrap();
+    assert_eq!(now.len(), 1);
+    assert_eq!((now[0].address, now[0].pointers), (target, job.len()));
+    drop(first_run);
+
+    let mut sizes = vec![job.len()];
+    for run in 1..=2 {
+        let game = Testbed::start();
+        let process = game.attach();
+        assert!(job.is_new_run(&process));
+        let target = game.address("player") + 0x20;
+        let clusters = job.clusters(&process, 4, 50).unwrap();
+        assert!(
+            clusters.iter().any(|c| c.address == target),
+            "the value is offered"
+        );
+        let before = job.len();
+        assert!(job.confirm(&process, 0x10).is_err());
+        assert_eq!(job.len(), before, "a wrong address drops nothing");
+        job.confirm(&process, target).unwrap();
+        assert!(!job.is_new_run(&process));
+        assert_eq!((job.checks(), job.restarts()), (run, run));
+        sizes.push(job.len());
+        job.apply(table.get_mut(id).unwrap());
+        let entry = table.get(id).unwrap();
+        let modules = process.modules().unwrap();
+        assert_eq!(entry.resolve(&process, &modules), Some(target));
+        if run == 2 {
+            let mut game = game;
+            // The player object moves; the pointers follow it.
+            game.send("respawn");
+            let moved = game.address("player") + 0x20;
+            assert_ne!(moved, target);
+            assert_eq!(entry.resolve(&process, &modules), Some(moved));
+            let real = real_chain(&game, &process);
+            assert_eq!(real.resolve(&process, &modules), Some(moved));
+            assert_eq!(entry.location.resolve(&process, &modules), Some(moved));
+        }
+    }
+    println!(
+        "candidates per round: {sizes:?}, best {}",
+        job.best()[0].describe()
+    );
+    assert!(sizes[1] < sizes[0] || sizes[0] < 5);
+    assert!(
+        job.best().contains(&real) || job.len() > 5,
+        "the real chain is among the best"
+    );
+
+    let path = scan_dir().join(format!("pointer-{}.json", std::process::id()));
+    job.save(&path).unwrap();
+    let mut loaded = Job::load(&path).unwrap().unwrap();
+    assert_eq!((loaded.len(), loaded.restarts()), (job.len(), 2));
+    std::fs::remove_file(&path).unwrap();
+    assert!(Job::load(&path).unwrap().is_none());
+
+    assert!(loaded.undo());
+    assert_eq!((loaded.len(), loaded.checks()), (sizes[1], 1));
+    assert!(loaded.undo());
+    assert_eq!(loaded.len(), sizes[0]);
+    assert!(!loaded.undo());
+    loaded.apply(table.get_mut(id).unwrap());
+    assert_eq!(table.get(id).unwrap().location, original);
+    assert!(table.get(id).unwrap().backups.is_empty());
+}
+
+#[test]
+fn a_neighbour_reaches_the_value_beside() {
+    let game = Testbed::start();
+    let process = game.attach();
+    let modules = process.modules().unwrap();
+    let x = Entry {
+        id: 1,
+        name: "Player X".into(),
+        group: "pos".into(),
+        location: real_chain(&game, &process),
+        value_type: ValueType::F32,
+        length: 4,
+        backups: vec![real_chain(&game, &process)],
+    };
+    let y = x.neighbour(1);
+    assert_eq!((y.name.as_str(), y.group.as_str()), ("Player Y", "pos"));
+    let player = game.address("player");
+    assert_eq!(y.resolve(&process, &modules), Some(player + 0x24));
+    let back = y.neighbour(-1);
+    assert_eq!(back.name, "Player X");
+    assert_eq!(back.location, x.location);
+    assert_eq!(back.backups, x.backups);
+    assert_eq!(x.neighbour(-1).name, "Player X -4");
+}
+
+#[test]
+fn backups_outvote_a_broken_pointer() {
+    let game = Testbed::start();
+    let process = game.attach();
+    let modules = process.modules().unwrap();
+    let right = real_chain(&game, &process);
+    let wrong = Location::Module {
+        module: "testbed.exe".into(),
+        offset: 0,
+    };
+    let target = game.address("player") + 0x20;
+    let mut entry = Entry {
+        id: 1,
+        name: String::new(),
+        group: String::new(),
+        location: wrong.clone(),
+        value_type: ValueType::F32,
+        length: 4,
+        backups: vec![right.clone(), right.clone()],
+    };
+    assert_eq!(entry.resolve(&process, &modules), Some(target));
+    // A tie goes to the best ranked.
+    entry.backups = vec![right];
+    assert_eq!(
+        entry.resolve(&process, &modules),
+        wrong.resolve(&process, &modules)
+    );
+}
+
+/// `cargo test --release -p engine --test testbed -- --ignored --nocapture`
+#[test]
+#[ignore = "uses about 1.5 GB of RAM"]
+fn pointer_finder_at_game_size() {
+    const MB: usize = 1100;
+    let timed = |label: &str, started: std::time::Instant| {
+        println!("{label}: {:.2}s", started.elapsed().as_secs_f32());
+    };
+    let game = Testbed::with_ballast(MB);
+    let process = game.attach();
+    let target = game.address("player") + 0x20;
+    let original = Location::Absolute {
+        address: target,
+        session: process.session,
+    };
+    let clock = std::time::Instant::now();
+    let started = std::cell::Cell::new(clock);
+    let mut job = Job::search(&process, original, target, &Progress::default(), |phase| {
+        println!("{phase} at {:.2}s", clock.elapsed().as_secs_f32());
+        started.set(std::time::Instant::now());
+    })
+    .unwrap();
+    timed("search", clock);
+    println!("{} candidates", job.len());
+    let real = real_chain(&game, &process);
+    assert!(job.best().contains(&real), "{:?}", job.best());
+    let path = scan_dir().join("big-pointer.json");
+    let started = std::time::Instant::now();
+    job.save(&path).unwrap();
+    timed("save", started);
+    println!(
+        "{} KB on disk",
+        std::fs::metadata(&path).unwrap().len() / 1024
+    );
+    std::fs::remove_file(path).unwrap();
+    drop(game);
+
+    for run in 1..=2 {
+        let game = Testbed::with_ballast(MB);
+        let process = game.attach();
+        let target = game.address("player") + 0x20;
+        let started = std::time::Instant::now();
+        let clusters = job.clusters(&process, 4, 30).unwrap();
+        timed("check", started);
+        let place = clusters.iter().position(|c| c.address == target);
+        println!("run {run}: value is number {place:?} of {}", clusters.len());
+        for c in clusters.iter().take(4) {
+            println!("   {:X}: {} pointers", c.address, c.pointers);
+        }
+        job.confirm(&process, target).unwrap();
+        println!(
+            "run {run}: {} left, best {}",
+            job.len(),
+            job.best()[0].describe()
+        );
+        assert!(job.best().contains(&real_chain(&game, &process)));
+    }
+}
+
+#[test]
+fn ignored_results_stay_gone() {
+    let game = Testbed::start();
+    let process = game.attach();
+    let health = game.address("player") + 0x28;
+    // An unknown scan is stored densely, an exact one sparsely: cover both.
+    for compare in [
+        Compare::Unknown,
+        Compare::Exact {
+            value: "100".into(),
+        },
+    ] {
+        let mut scanner = first(&process, ValueType::I32, compare);
+        let before = scanner.count();
+        let mut gone: Vec<u64> = scanner
+            .hits(0, 100)
+            .unwrap()
+            .iter()
+            .map(|h| h.address)
+            .filter(|&a| a != health)
+            .take(3)
+            .collect();
+        gone.push(health);
+        let revision = scanner.revision();
+        // Repeats and addresses that are not results are skipped.
+        scanner.remove(&[gone.clone(), gone.clone(), vec![1, u64::MAX]].concat());
+        assert_eq!(scanner.count(), before - gone.len() as u64);
+        assert_ne!(scanner.revision(), revision);
+        assert!(!addresses_contain(&scanner, health));
+        next(&mut scanner, &process, Compare::Unchanged);
+        assert!(!addresses_contain(&scanner, health));
+    }
 }

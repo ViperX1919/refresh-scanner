@@ -1,20 +1,23 @@
 //! First scan / next scan.
 //!
 //! Memory is handled in blocks. A block with many candidates is "dense": a bitmap
-//! stays in RAM and the block's bytes (the "previous values") go to a scan file.
-//! A block with few candidates is "sparse": offsets and values stay in RAM.
+//! plus the block's bytes (the "previous values"). Those bytes stay in RAM while
+//! there is plenty free, and go to a scan file beyond that. A block with few
+//! candidates is "sparse": offsets and values stay in RAM.
 
 use crate::process::{Process, Region};
 use crate::value::{float_tolerance, parse_float, Pattern, ValueType};
 use crate::Result;
 use rayon::prelude::*;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const BLOCK: u64 = 256 * 1024;
 const BATCH: usize = 128;
@@ -60,6 +63,36 @@ pub enum Compare {
     Decreased,
     /// Keeps every readable result and only updates the "previous" values.
     Refresh,
+    /// Drops values outside a range, judged on the values from the last scan.
+    /// Nothing is re-read, so later comparisons are unaffected.
+    Clean {
+        /// Blank means no limit.
+        min: String,
+        max: String,
+        /// Also drop NaN, infinity and specks such as 1e-41.
+        junk: bool,
+        zeros: bool,
+    },
+}
+
+/// A float this close to zero, but not zero, is almost never a real game value.
+const SPECK: f64 = 1e-6;
+/// Most results that can be put in order.
+pub const SORT_LIMIT: u64 = 200_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortBy {
+    Address,
+    /// The value in the process right now.
+    Value,
+    /// The value at the last scan.
+    Previous,
+}
+
+fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Relaxed)
 }
 
 #[derive(Default)]
@@ -84,11 +117,25 @@ pub struct Hit {
     pub previous: Vec<u8>,
 }
 
+/// Where a dense block's previous bytes are.
+enum Stored {
+    Memory(Vec<u8>),
+    Disk { offset: u64, len: u32 },
+}
+
+impl Stored {
+    fn load<'a>(&'a self, file: &ScanFile) -> Result<Cow<'a, [u8]>> {
+        Ok(match self {
+            Self::Memory(bytes) => Cow::Borrowed(bytes),
+            Self::Disk { offset, len } => Cow::Owned(file.read(*offset, *len as usize)?),
+        })
+    }
+}
+
 enum Data {
     Dense {
         mask: Vec<u64>,
-        file_offset: u64,
-        file_len: u32,
+        bytes: Stored,
         count: u32,
     },
     Sparse {
@@ -217,6 +264,31 @@ fn matcher(ty: ValueType, compare: &Compare, width: usize) -> Result<Matcher> {
             _ => return Err("Range scans need a number type".into()),
         },
         Compare::Unknown | Compare::Refresh => Box::new(|_, _| true),
+        Compare::Clean {
+            min,
+            max,
+            junk,
+            zeros,
+        } => {
+            if !ty.is_numeric() {
+                return Err("Cleaning needs a number type".into());
+            }
+            let limit = |t: &str, none: f64| match t.trim() {
+                "" => Ok(none),
+                t => number(t),
+            };
+            let (a, b) = (limit(min, f64::NEG_INFINITY)?, limit(max, f64::INFINITY)?);
+            let (lo, hi) = (a.min(b), a.max(b));
+            let (junk, zeros) = (*junk, *zeros);
+            Box::new(move |c, _| {
+                let v = ty.number(c);
+                if !v.is_finite() {
+                    return !junk;
+                }
+                let speck = v != 0.0 && v.abs() < SPECK;
+                v >= lo && v <= hi && !(junk && speck) && !(zeros && v == 0.0)
+            })
+        }
         Compare::Changed => Box::new(|c, p| c != p),
         Compare::Unchanged => Box::new(|c, p| c == p),
         Compare::Increased | Compare::Decreased => {
@@ -288,6 +360,7 @@ pub struct Scanner {
     blocks: Vec<Block>,
     file: ScanFile,
     count: u64,
+    revision: u64,
 }
 
 impl Scanner {
@@ -298,6 +371,55 @@ impl Scanner {
 
     pub fn count(&self) -> u64 {
         self.count
+    }
+
+    /// Changes whenever the results do.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Every result in order. Only for up to [`SORT_LIMIT`] results.
+    pub fn sorted(&self, process: &Process, by: SortBy, descending: bool) -> Result<Vec<Hit>> {
+        if self.count > SORT_LIMIT {
+            return Err("Too many results to sort".into());
+        }
+        let ty = self.value_type;
+        let hits = self.hits(0, self.count as usize)?;
+        let mut keyed: Vec<(Option<Vec<u8>>, Hit)> = hits
+            .into_iter()
+            .map(|hit| {
+                let key = match by {
+                    SortBy::Address => None,
+                    SortBy::Value => process.read_bytes(hit.address, self.width),
+                    SortBy::Previous => Some(hit.previous.clone()),
+                };
+                (key, hit)
+            })
+            .collect();
+        let directed = |o: Ordering| if descending { o.reverse() } else { o };
+        keyed.sort_by(|(a, x), (b, y)| {
+            if by == SortBy::Address {
+                return directed(x.address.cmp(&y.address));
+            }
+            // Unreadable and NaN values go last either way.
+            let usable = |k: &Option<Vec<u8>>| {
+                k.as_ref()
+                    .is_some_and(|k| !ty.is_numeric() || !ty.number(k).is_nan())
+            };
+            match (usable(a), usable(b)) {
+                (true, true) => {
+                    let (a, b) = (a.as_deref().unwrap(), b.as_deref().unwrap());
+                    directed(if ty.is_numeric() {
+                        ty.order(a, b).unwrap_or(Ordering::Equal)
+                    } else {
+                        a.cmp(b)
+                    })
+                }
+                (a, b) => b.cmp(&a),
+            }
+            .then(x.address.cmp(&y.address))
+        });
+        Ok(keyed.into_iter().map(|(_, hit)| hit).collect())
     }
 
     pub fn first(
@@ -362,6 +484,7 @@ impl Scanner {
             blocks: Vec::new(),
             file: ScanFile::create(dir)?,
             count: 0,
+            revision: next_revision(),
         };
 
         let run =
@@ -436,6 +559,7 @@ impl Scanner {
             .store(self.blocks.iter().map(|b| b.len as u64).sum(), Relaxed);
 
         let old = &self.file;
+        let stored_only = matches!(compare, Compare::Clean { .. });
         let run = |block: &Block| -> Result<Option<Output>> {
             if progress.cancel.load(Relaxed) {
                 return Err("Scan cancelled".into());
@@ -443,15 +567,14 @@ impl Scanner {
             progress.done.fetch_add(block.len as u64, Relaxed);
             let mut now = vec![0; block.read_len as usize];
             match &block.data {
-                Data::Dense {
-                    mask,
-                    file_offset,
-                    file_len,
-                    ..
-                } => {
-                    let before = old.read(*file_offset, *file_len as usize)?;
-                    let got = process.read_prefix(block.base, &mut now);
-                    now.truncate(got);
+                Data::Dense { mask, bytes, .. } => {
+                    let before = bytes.load(old)?;
+                    if stored_only {
+                        now = before.to_vec();
+                    } else {
+                        let got = process.read_prefix(block.base, &mut now);
+                        now.truncate(got);
+                    }
                     let offsets: Vec<u32> = mask_offsets(mask, align)
                         .filter(|&o| {
                             let r = o as usize..o as usize + width;
@@ -464,12 +587,15 @@ impl Scanner {
                 }
                 Data::Sparse { offsets, values } => {
                     // One big read is fastest; if the block has holes, read each hit.
-                    let whole = offsets.len() > 8 && process.read(block.base, &mut now);
+                    let whole =
+                        !stored_only && offsets.len() > 8 && process.read(block.base, &mut now);
                     let mut kept = Vec::new();
                     let mut kept_values = Vec::new();
                     let mut one = vec![0; width];
                     for (&o, before) in offsets.iter().zip(values.chunks_exact(width)) {
-                        let current: &[u8] = if whole {
+                        let current: &[u8] = if stored_only {
+                            before
+                        } else if whole {
                             &now[o as usize..o as usize + width]
                         } else if process.read(block.base + o as u64, &mut one) {
                             &one
@@ -512,9 +638,49 @@ impl Scanner {
             return Ok(false);
         }
         self.count = count;
+        self.revision = next_revision();
         self.blocks = blocks;
         self.file = file;
         Ok(true)
+    }
+
+    /// Throws out the results at these addresses until the next new scan.
+    pub fn remove(&mut self, addresses: &[u64]) {
+        let (width, align) = (self.width, self.align);
+        let mut removed = 0;
+        for &address in addresses {
+            let after = self.blocks.partition_point(|b| b.base <= address);
+            let Some(block) = after.checked_sub(1).map(|i| &mut self.blocks[i]) else {
+                continue;
+            };
+            let offset = address - block.base;
+            if offset >= block.len as u64 {
+                continue;
+            }
+            match &mut block.data {
+                Data::Dense { mask, count, .. } => {
+                    let slot = offset as usize / align;
+                    let bit = 1u64 << (slot % 64);
+                    if (offset as usize).is_multiple_of(align) && mask[slot / 64] & bit != 0 {
+                        mask[slot / 64] &= !bit;
+                        *count -= 1;
+                        removed += 1;
+                    }
+                }
+                Data::Sparse { offsets, values } => {
+                    if let Ok(i) = offsets.binary_search(&(offset as u32)) {
+                        offsets.remove(i);
+                        values.drain(i * width..(i + 1) * width);
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        if removed > 0 {
+            self.blocks.retain(|b| b.count() > 0);
+            self.count -= removed;
+            self.revision = next_revision();
+        }
     }
 
     /// A window of the results, in address order.
@@ -532,13 +698,8 @@ impl Scanner {
             }
             let take = limit - out.len();
             match &block.data {
-                Data::Dense {
-                    mask,
-                    file_offset,
-                    file_len,
-                    ..
-                } => {
-                    let bytes = self.file.read(*file_offset, *file_len as usize)?;
+                Data::Dense { mask, bytes, .. } => {
+                    let bytes = bytes.load(&self.file)?;
                     for o in mask_offsets(mask, self.align)
                         .skip(skip as usize)
                         .take(take)
@@ -569,10 +730,22 @@ impl Scanner {
     }
 }
 
+/// How much of one result set may be held in RAM. A next scan briefly holds
+/// two, so this is a third of what is free, and never more than 4 GB.
+fn memory_budget() -> u64 {
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return 0;
+    }
+    (status.ullAvailPhys / 3).min(4 << 30)
+}
+
 struct BlockWriter<'a> {
     out: BufWriter<&'a File>,
     offset: u64,
     cap: u64,
+    memory_left: u64,
 }
 
 impl<'a> BlockWriter<'a> {
@@ -581,6 +754,7 @@ impl<'a> BlockWriter<'a> {
             out: BufWriter::with_capacity(1 << 20, &file.file),
             offset: 0,
             cap,
+            memory_left: memory_budget(),
         }
     }
 
@@ -588,6 +762,14 @@ impl<'a> BlockWriter<'a> {
         Ok(match output {
             Output::Sparse { offsets, values } => Data::Sparse { offsets, values },
             Output::Dense { mask, bytes, count } => {
+                if let Some(left) = self.memory_left.checked_sub(bytes.len() as u64) {
+                    self.memory_left = left;
+                    return Ok(Data::Dense {
+                        mask,
+                        bytes: Stored::Memory(bytes),
+                        count,
+                    });
+                }
                 let file_offset = self.offset;
                 self.offset += bytes.len() as u64;
                 if self.offset > self.cap {
@@ -598,8 +780,10 @@ impl<'a> BlockWriter<'a> {
                     .map_err(|e| format!("Cannot write scan file: {e}"))?;
                 Data::Dense {
                     mask,
-                    file_offset,
-                    file_len: bytes.len() as u32,
+                    bytes: Stored::Disk {
+                        offset: file_offset,
+                        len: bytes.len() as u32,
+                    },
                     count,
                 }
             }

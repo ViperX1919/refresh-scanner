@@ -1,5 +1,6 @@
 //! The saved address list, stored per game.
 
+use crate::binds::Group;
 use crate::process::{Module, Process};
 use crate::value::ValueType;
 use crate::Result;
@@ -66,6 +67,23 @@ impl Location {
         }
     }
 
+    /// The place `delta` bytes further along, reached the same way. This is
+    /// how a pointer to Y also gives X, which sits just before it.
+    pub fn shifted(&self, delta: i64) -> Self {
+        let mut moved = self.clone();
+        match &mut moved {
+            Self::Absolute { address, .. } => *address = address.wrapping_add_signed(delta),
+            Self::Module { offset, .. } => *offset = offset.wrapping_add_signed(delta),
+            Self::Pointer {
+                offset, offsets, ..
+            } => match offsets.last_mut() {
+                Some(last) => *last += delta,
+                None => *offset = offset.wrapping_add_signed(delta),
+            },
+        }
+        moved
+    }
+
     pub fn describe(&self) -> String {
         let hex = |v: i64| {
             if v < 0 {
@@ -103,12 +121,73 @@ pub struct Entry {
     pub value_type: ValueType,
     /// Bytes to show for text and byte entries.
     pub length: usize,
+    /// Other pointers to the same value, found by the pointer finder.
+    #[serde(default)]
+    pub backups: Vec<Location>,
+}
+
+impl Entry {
+    /// An unsaved entry for the value of the same type just after this one
+    /// (`direction` 1) or just before it (-1). A name such as "Player Y"
+    /// becomes "Player X".
+    pub fn neighbour(&self, direction: i64) -> Self {
+        let delta = direction * self.length as i64;
+        let mut words: Vec<String> = self.name.split(' ').map(String::from).collect();
+        let renamed = words.iter_mut().any(|word| {
+            let next = match (word.as_str(), direction) {
+                ("y", -1) => "x",
+                ("Y", -1) => "X",
+                ("x", 1) => "y",
+                ("X", 1) => "Y",
+                ("y", 1) => "z",
+                ("Y", 1) => "Z",
+                _ => return false,
+            };
+            *word = next.into();
+            true
+        });
+        Self {
+            id: 0,
+            name: if renamed {
+                words.join(" ")
+            } else {
+                format!("{} {delta:+}", self.name)
+            },
+            group: self.group.clone(),
+            location: self.location.shifted(delta),
+            value_type: self.value_type,
+            length: self.length,
+            backups: self.backups.iter().map(|l| l.shifted(delta)).collect(),
+        }
+    }
+
+    /// Where the value is now. With backups, the address most of them agree on
+    /// wins, so one pointer going wrong does not matter.
+    pub fn resolve(&self, process: &Process, modules: &[Module]) -> Option<u64> {
+        if self.backups.is_empty() {
+            return self.location.resolve(process, modules);
+        }
+        let found: Vec<u64> = std::iter::once(&self.location)
+            .chain(&self.backups)
+            .filter_map(|l| l.resolve(process, modules))
+            .filter(|&a| process.read(a, &mut [0]))
+            .collect();
+        // `max_by_key` keeps the last of equals; reversed, that is the best ranked.
+        found
+            .iter()
+            .rev()
+            .max_by_key(|&&a| found.iter().filter(|&&b| b == a).count())
+            .copied()
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Table {
     next_id: u64,
     pub entries: Vec<Entry>,
+    /// Keybinds that act on the entries.
+    #[serde(default)]
+    pub groups: Vec<Group>,
 }
 
 impl Table {
@@ -154,6 +233,23 @@ impl Table {
         entry.id = self.next_id;
         self.entries.push(entry);
         self.next_id
+    }
+
+    /// Also takes the entries out of any keybinds.
+    pub fn remove(&mut self, ids: &[u64]) {
+        self.entries.retain(|e| !ids.contains(&e.id));
+        for bind in self.groups.iter_mut().flat_map(|g| &mut g.binds) {
+            bind.targets.retain(|id| !ids.contains(id));
+        }
+    }
+
+    /// Replaces the keybind groups, numbering the new ones.
+    pub fn set_groups(&mut self, mut groups: Vec<Group>) {
+        for group in groups.iter_mut().filter(|g| g.id == 0) {
+            self.next_id += 1;
+            group.id = self.next_id;
+        }
+        self.groups = groups;
     }
 
     pub fn get(&self, id: u64) -> Option<&Entry> {

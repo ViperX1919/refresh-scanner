@@ -8,6 +8,9 @@
 //!   standing still: unchanged;
 //! * holding a key, compared with values read during the same press, or while
 //!   standing still just before it: increased or decreased;
+//! * standing still again after exactly one press, compared with values read
+//!   while standing still before it: increased or decreased (so a short step
+//!   counts even if no pass ran during it);
 //! * anything else: only re-read the values.
 //!
 //! A pass is also thrown away if the keys changed while it ran, or if nothing
@@ -22,6 +25,8 @@ use std::time::{Duration, Instant};
 const PRESS_SETTLE: Duration = Duration::from_millis(200);
 /// Time for the character to come to rest after keys are released.
 const RELEASE_SETTLE: Duration = Duration::from_millis(400);
+/// A shorter press may not have moved anything.
+const MIN_PRESS: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -40,6 +45,8 @@ pub struct Movement {
     pub direction: Direction,
     pub epoch: u64,
     pub since: Instant,
+    /// The direction that was just released, if standing still after a press.
+    pub released: Option<Direction>,
 }
 
 impl Default for Movement {
@@ -48,6 +55,7 @@ impl Default for Movement {
             direction: Direction::Paused,
             epoch: 0,
             since: Instant::now(),
+            released: None,
         }
     }
 }
@@ -55,6 +63,9 @@ impl Default for Movement {
 impl Movement {
     pub fn update(&mut self, direction: Direction) {
         if direction != self.direction {
+            let pressed = matches!(self.direction, Direction::Up | Direction::Down)
+                && self.since.elapsed() >= MIN_PRESS;
+            self.released = (direction == Direction::Idle && pressed).then_some(self.direction);
             self.direction = direction;
             self.epoch += 1;
             self.since = Instant::now();
@@ -79,6 +90,16 @@ fn plan(last: Option<Stamp>, now: &Movement) -> Option<Compare> {
     };
     if now.since.elapsed() < settle {
         return None;
+    }
+    // Standing -> one press -> standing, with nothing read in between.
+    if let (Some(released), Some(l)) = (now.released, last) {
+        if l.direction == Direction::Idle && l.epoch + 2 == now.epoch {
+            return Some(if released == Direction::Up {
+                Compare::Increased
+            } else {
+                Compare::Decreased
+            });
+        }
     }
     let usable = last.is_some_and(|l| {
         l.epoch == now.epoch
@@ -155,6 +176,7 @@ mod tests {
             direction,
             epoch,
             since: Instant::now() - Duration::from_secs(1),
+            released: None,
         }
     }
 
@@ -179,6 +201,46 @@ mod tests {
         // A whole press went by unseen.
         assert_eq!(plan(stamp(Idle, 1), &at(Down, 4)), Some(Compare::Refresh));
         assert_eq!(plan(stamp(Idle, 1), &at(Paused, 2)), None);
+    }
+
+    #[test]
+    fn judges_a_whole_press_after_release() {
+        use Direction::*;
+        let after = |released, epoch| Movement {
+            released: Some(released),
+            ..at(Idle, epoch)
+        };
+        assert_eq!(
+            plan(stamp(Idle, 1), &after(Up, 3)),
+            Some(Compare::Increased)
+        );
+        assert_eq!(
+            plan(stamp(Idle, 1), &after(Down, 3)),
+            Some(Compare::Decreased)
+        );
+        // Two presses went by: the result could be anything.
+        assert_eq!(plan(stamp(Idle, 1), &after(Up, 5)), Some(Compare::Refresh));
+        // Values were read during the press, not before it.
+        assert_eq!(plan(stamp(Up, 2), &after(Up, 3)), Some(Compare::Refresh));
+        // Once judged, standing still goes on as usual.
+        assert_eq!(
+            plan(stamp(Idle, 3), &after(Up, 3)),
+            Some(Compare::Unchanged)
+        );
+    }
+
+    #[test]
+    fn remembers_only_a_real_press() {
+        let mut movement = Movement::default();
+        movement.update(Direction::Up);
+        movement.update(Direction::Idle);
+        assert_eq!(movement.released, None, "too short to have moved");
+        movement.update(Direction::Up);
+        movement.since -= Duration::from_secs(1);
+        movement.update(Direction::Idle);
+        assert_eq!(movement.released, Some(Direction::Up));
+        movement.update(Direction::Paused);
+        assert_eq!(movement.released, None);
     }
 
     #[test]

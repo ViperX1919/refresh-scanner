@@ -56,5 +56,6 @@
 
 <style>
   button { min-width: 0; padding: 4px 8px; overflow: hidden; text-overflow: ellipsis; }
-  button.waiting { border-color: var(--accent); color: var(--accent); }
+  button { font-family: var(--mono); font-weight: 700; }
+  button.waiting { border-color: var(--live); color: var(--live); }
 </style>

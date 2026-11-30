@@ -28,6 +28,9 @@ pub struct Module {
     pub name: String,
     pub base: u64,
     pub size: u64,
+    /// The file it was loaded from.
+    #[serde(skip)]
+    pub path: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -179,6 +182,7 @@ impl Process {
                 name: wide_to_string(&entry.szModule),
                 base: entry.modBaseAddr as u64,
                 size: entry.modBaseSize as u64,
+                path: wide_to_string(&entry.szExePath),
             });
             ok = unsafe { Module32NextW(snap.0, &mut entry) };
         }

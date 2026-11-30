@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, type ProcessInfo } from './api';
+  import Icon from './Icon.svelte';
   import { attempt } from './toast.svelte';
 
   let { onpick, onclose }: { onpick: (pid: number) => void; onclose: () => void } = $props();
@@ -29,9 +30,9 @@
 <div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && onclose()}>
   <div class="panel dialog" role="dialog" aria-label="Select process">
     <div class="panel-head">
-      Select process
+      <h2>Select process</h2>
       <span class="spacer"></span>
-      <button class="ghost" onclick={onclose} aria-label="Close">✕</button>
+      <button class="ghost" onclick={onclose} aria-label="Close"><Icon name="close" /></button>
     </div>
     <div class="tools">
       <input
@@ -62,10 +63,9 @@
 </div>
 
 <style>
-  .backdrop { position: fixed; inset: 0; background: #000a; display: grid; place-items: center; z-index: 10; }
-  .dialog { width: min(620px, 92vw); height: min(520px, 86vh); padding-bottom: 8px; }
-  .tools { display: flex; gap: 8px; padding: 0 8px 8px; }
+  .dialog { width: min(620px, 92vw); height: min(520px, 86vh); padding: 12px 14px 14px; }
+  .tools { display: flex; gap: 8px; padding-bottom: 8px; }
   .tools input { flex: 1; }
-  .check { display: flex; gap: 6px; align-items: center; padding: 0 10px 8px; color: var(--dim); }
+  .check { padding-bottom: 8px; color: var(--dim); }
   tbody tr { cursor: pointer; }
 </style>

@@ -14,10 +14,10 @@
       {
         "title": "Refresh",
         "dragDropEnabled": false,
-        "width": 960,
-        "height": 820,
+        "width": 1240,
+        "height": 840,
         "minWidth": 760,
-        "minHeight": 560,
+        "minHeight": 640,
         "theme": "Dark",
         "backgroundColor": "#0f131a"
       }

@@ -45,6 +45,37 @@ impl ValueType {
         self.fixed_size().is_some()
     }
 
+    pub fn is_integer(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+
+    /// A number moved by `step`, which must be whole for integer types. Integers
+    /// stop at their limits instead of wrapping round.
+    pub fn nudge(self, a: &[u8], step: f64) -> Vec<u8> {
+        let whole = step as i64;
+        match self {
+            // Single bytes are shown unsigned, so they stop at 0 and 255.
+            Self::I8 => vec![(a[0] as i64).saturating_add(whole).clamp(0, 255) as u8],
+            Self::I16 => i16::from_le_bytes(arr(a))
+                .saturating_add(whole.clamp(i16::MIN.into(), i16::MAX.into()) as i16)
+                .to_le_bytes()
+                .to_vec(),
+            Self::I32 => i32::from_le_bytes(arr(a))
+                .saturating_add(whole.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
+                .to_le_bytes()
+                .to_vec(),
+            Self::I64 => i64::from_le_bytes(arr(a))
+                .saturating_add(whole)
+                .to_le_bytes()
+                .to_vec(),
+            Self::F32 => (f32::from_le_bytes(arr(a)) + step as f32)
+                .to_le_bytes()
+                .to_vec(),
+            Self::F64 => (f64::from_le_bytes(arr(a)) + step).to_le_bytes().to_vec(),
+            Self::Text | Self::Utf16 | Self::Bytes => a.to_vec(),
+        }
+    }
+
     /// Formats raw memory. `bytes` should be as long as the value.
     pub fn format(self, bytes: &[u8]) -> String {
         if let Some(size) = self.fixed_size() {
@@ -123,6 +154,17 @@ impl ValueType {
             Self::F64 => f64::from_le_bytes(arr(a)).partial_cmp(&f64::from_le_bytes(arr(b)))?,
             _ => return None,
         })
+    }
+
+    /// Any numeric value as a float, for sorting and cleaning. NaN for text.
+    pub fn number(self, a: &[u8]) -> f64 {
+        match self {
+            Self::I8 => a[0] as f64,
+            Self::I16 => i16::from_le_bytes(arr(a)) as f64,
+            Self::I32 => i32::from_le_bytes(arr(a)) as f64,
+            Self::I64 => i64::from_le_bytes(arr(a)) as f64,
+            _ => self.as_f64(a),
+        }
     }
 
     /// Value as a float, used for range matching on float types.
@@ -257,6 +299,17 @@ mod tests {
         ] {
             assert_eq!(ty.format(&ty.encode(text).unwrap()), text);
         }
+    }
+
+    #[test]
+    fn nudging_stops_at_the_limits() {
+        let n =
+            |ty: ValueType, from: &str, step| ty.format(&ty.nudge(&ty.encode(from).unwrap(), step));
+        assert_eq!(n(ValueType::I8, "250", 10.0), "255");
+        assert_eq!(n(ValueType::I8, "3", -10.0), "0");
+        assert_eq!(n(ValueType::I16, "32000", 10000.0), "32767");
+        assert_eq!(n(ValueType::I32, "5", -8.0), "-3");
+        assert_eq!(n(ValueType::F32, "1.5", -0.25), "1.25");
     }
 
     #[test]

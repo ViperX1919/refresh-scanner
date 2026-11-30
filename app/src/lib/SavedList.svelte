@@ -1,16 +1,54 @@
 <script lang="ts">
-  import { api, DRAG_RESULTS, isNumber, typeLabel, VALUE_TYPES, type ListRow, type ValueType } from './api';
+  import { tick } from 'svelte';
+  import {
+    api,
+    DRAG_RESULTS,
+    isNumber,
+    typeLabel,
+    VALUE_TYPES,
+    type ListRow,
+    type Order,
+    type PointerJob,
+    type ValueType,
+  } from './api';
+  import { onEmptySpace, copied, copyRows, copyText, elsewhere, isCopiedRows, lines, pane } from './clipboard';
+  import ContextMenu, { type Menu } from './ContextMenu.svelte';
+  import Icon from './Icon.svelte';
+  import SortHeader from './SortHeader.svelte';
+  import { compareCells, nextOrder } from './sort';
   import { unlikely } from './outliers';
-  import { attempt } from './toast.svelte';
+  import { attempt, showError } from './toast.svelte';
   import Unlikely from './Unlikely.svelte';
 
-  let { entries, attached, onchanged }: { entries: ListRow[]; attached: boolean; onchanged: () => Promise<void> } =
-    $props();
+  let {
+    entries,
+    attached,
+    onchanged,
+    onbind,
+    boundKeys,
+    jobs,
+    onpointer,
+    selected = $bindable([]),
+  }: {
+    entries: ListRow[];
+    attached: boolean;
+    onchanged: () => Promise<void>;
+    /** Opens the keybinds menu for the selected rows. */
+    onbind: () => void;
+    /** Key names bound to each entry id. */
+    boundKeys: Record<number, string[]>;
+    /** Entries with a pointer search. */
+    jobs: PointerJob[];
+    /** Opens the pointer finder for an entry. */
+    onpointer: (id: number) => void;
+    selected?: number[];
+  } = $props();
 
   type Field = 'name' | 'group' | 'value';
   let editing = $state<{ id: number; field: Field } | null>(null);
   let draft = $state('');
-  let original = '';
+  /** Something was typed, so leaving the box writes it. */
+  let touched = $state(false);
 
   let adding = $state(false);
   let newAddress = $state('');
@@ -18,10 +56,31 @@
   let newType = $state<ValueType>('i32');
   let newLength = $state(16);
 
-  let selected = $state<number[]>([]);
+  type Column = 'name' | 'group' | 'location' | 'valueType' | 'value';
+  let order = $state<Order<Column> | null>(null);
+  /** Ids in sorted order, fixed at the click so rows don't jump as values move. */
+  let ranking = $state<number[]>([]);
+
+  const shown = $derived.by(() => {
+    if (!order) return entries;
+    const rank = (id: number) => {
+      const at = ranking.indexOf(id);
+      return at < 0 ? ranking.length : at;
+    };
+    return [...entries].sort((a, b) => rank(a.id) - rank(b.id));
+  });
+
+  function sortBy(by: Column) {
+    order = nextOrder(order, by);
+    if (!order) return;
+    const { descending } = order;
+    ranking = [...entries].sort((a, b) => compareCells(a[by], b[by], descending)).map((e) => e.id);
+  }
+
   let anchor = 0;
+  /** The selection as it was before the last plain click narrowed it. */
+  let before: number[] = [];
   let dropping = $state(false);
-  let wrap: HTMLElement;
 
   // Entries can disappear (removed, or another game attached).
   const chosen = $derived(selected.filter((id) => entries.some((e) => e.id === id)));
@@ -41,28 +100,124 @@
     });
   });
 
+  /** Each group keeps its own map colour. */
+  const HUES = ['var(--course)', 'var(--live)', 'var(--water)', 'var(--good)', 'var(--contour)'];
+  const groups = $derived([...new Set(entries.map((e) => e.group).filter(Boolean))].sort());
+  const hue = (group: string) => HUES[groups.indexOf(group) % HUES.length];
+
   function select(event: MouseEvent, index: number) {
     if (event.target instanceof HTMLInputElement || event.target instanceof HTMLButtonElement) return;
-    wrap.focus({ preventScroll: true });
-    const id = entries[index].id;
+    const id = shown[index].id;
     if (event.shiftKey) {
+      before = [];
       const [a, b] = [Math.min(anchor, index), Math.max(anchor, index)];
-      selected = entries.slice(a, b + 1).map((e) => e.id);
+      selected = shown.slice(a, b + 1).map((e) => e.id);
       return;
     }
     anchor = index;
     if (event.ctrlKey) {
+      before = [];
       selected = chosen.includes(id) ? chosen.filter((s) => s !== id) : [...chosen, id];
-    } else if (!chosen.includes(id)) {
-      // Clicking inside a selection keeps it, so a value can be double-clicked.
+    } else if (event.detail < 2) {
+      // A click switches to that row. A double-click puts the group back (see
+      // `edit`), so several can still be changed at once.
+      before = chosen;
       selected = [id];
     }
   }
 
+  const beside = (id: number, direction: -1 | 1) =>
+    run(async () => (selected = [await api.listAddNeighbour(id, direction)]));
+
   const remove = (ids: number[]) => run(() => api.listRemove(ids));
 
+  /** The selected rows, in the order they are shown. */
+  const picked = () => shown.filter((e) => chosen.includes(e.id));
+
+  let menu = $state<Menu | null>(null);
+
+  function copySelected(event?: ClipboardEvent) {
+    const rows = picked();
+    const ids = rows.map((r) => r.id);
+    copyRows(rows.map((r) => r.value), () => api.listCopy(ids), event);
+  }
+
+  /** Adds the copied rows again, even though they are already listed. */
+  async function pasteRows() {
+    await run(async () => (selected = await api.listPaste()));
+  }
+
+  /** One line goes to every selected row; several go one to each. */
+  async function writeValues(values: string[]) {
+    const rows = picked();
+    if (!rows.length) return;
+    if (values.length === 1) {
+      await run(() => api.listSetValue(rows.map((r) => r.id), values[0]));
+    } else if (values.length === rows.length) {
+      await run(async () => {
+        for (const [i, row] of rows.entries()) await api.listSetValue([row.id], values[i]);
+      });
+    } else {
+      showError(`${values.length} values were copied but ${rows.length} rows are selected`);
+    }
+  }
+
+  function openMenu(event: MouseEvent, row?: ListRow) {
+    // Text boxes keep their own menu.
+    if (event.target instanceof HTMLInputElement && event.target.type !== 'checkbox') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (row && !chosen.includes(row.id)) selected = [row.id];
+    const rows = row ? picked() : [];
+    const values = copied.text;
+    const items = rows.length
+      ? [
+          { label: 'Copy', hint: 'Ctrl+C', action: () => copySelected() },
+          ...(values
+            ? [
+                { label: 'Paste as new rows', hint: 'Ctrl+V', action: pasteRows },
+                { label: 'Write copied value here', action: () => writeValues(lines(values)) },
+              ]
+            : []),
+          { label: 'Copy address', action: () => copyText(rows.map((r) => r.address ?? r.location)) },
+          ...(rows.length === 1
+            ? [
+                { label: 'Find a stable pointer', action: () => onpointer(rows[0].id) },
+                // X sits just before Y, so one working pointer gives both.
+                { label: 'Add the value just before', hint: 'X from Y', action: () => beside(rows[0].id, -1) },
+                { label: 'Add the value just after', hint: 'Y from X', action: () => beside(rows[0].id, 1) },
+              ]
+            : []),
+          { label: 'Bind to keys…', action: onbind },
+          { label: 'Delete', hint: 'Del', action: () => remove(rows.map((r) => r.id)) },
+        ]
+      : values
+        ? [{ label: 'Paste as new rows', hint: 'Ctrl+V', action: pasteRows }]
+        : [];
+    if (items.length) menu = { x: event.clientX, y: event.clientY, items };
+  }
+
+  // Listening on the window: focus is often nowhere in particular.
+  function onCopy(event: ClipboardEvent) {
+    if (pane.last === 'list' && chosen.length && !elsewhere(event)) copySelected(event);
+  }
+
+  function onPaste(event: ClipboardEvent) {
+    if (!attached || elsewhere(event)) return;
+    const text = event.clipboardData?.getData('text/plain') ?? '';
+    if (isCopiedRows(text)) {
+      // Rows copied here (or from the scan results) are added again.
+      event.preventDefault();
+      pasteRows();
+    } else if (text && pane.last === 'list' && chosen.length) {
+      // Text from somewhere else is a value for the selected rows.
+      event.preventDefault();
+      writeValues(lines(text));
+    }
+  }
+
   function listKeys(event: KeyboardEvent) {
-    if (event.target instanceof HTMLInputElement) return;
+    if (pane.last !== 'list' || elsewhere(event)) return;
     if (event.ctrlKey && event.key.toLowerCase() === 'a') {
       event.preventDefault();
       selected = entries.map((e) => e.id);
@@ -98,18 +253,18 @@
   }
 
   function edit(row: ListRow, field: Field) {
+    if (before.includes(row.id)) selected = before;
     editing = { id: row.id, field };
-    draft = original = row[field];
+    draft = row[field];
+    touched = false;
   }
 
-  async function commit(row: ListRow, entered = false) {
+  async function commit(row: ListRow) {
     const current = editing;
     editing = null;
-    if (!current || current.id !== row.id) return;
+    // Untouched boxes change nothing: a live value may have moved on meanwhile.
+    if (!current || current.id !== row.id || !touched) return;
     const ids = targets(row);
-    // Compare with the text at the start of editing: a live value may have moved
-    // on. Enter on a selection still applies it to the other rows.
-    if (draft === original && !(entered && current.field !== 'name' && ids.length > 1)) return;
     if (current.field === 'value') {
       await run(() => api.listSetValue(ids, draft));
     } else if (current.field === 'group') {
@@ -120,7 +275,7 @@
   }
 
   function keys(event: KeyboardEvent, row: ListRow) {
-    if (event.key === 'Enter') commit(row, true);
+    if (event.key === 'Enter') commit(row);
     if (event.key === 'Escape') editing = null;
   }
 
@@ -135,15 +290,53 @@
 
   const focus = (node: HTMLInputElement) => {
     node.focus();
-    node.select();
+    // The text is only filled in after this runs, so select once it is there.
+    tick().then(() => node.select());
   };
+
+  /** Another selected row that the open editor will also write to. */
+  const mirrored = (row: ListRow, field: Field) =>
+    field !== 'name' &&
+    editing?.field === field &&
+    editing.id !== row.id &&
+    chosen.includes(editing.id) &&
+    chosen.includes(row.id);
 </script>
 
+{#snippet marker(row: ListRow)}
+  {@const job = jobs.find((j) => j.id === row.id)}
+  {#if job}
+    <button
+      class="ghost marker"
+      class:proven={job.restarts > 0}
+      aria-label="Pointer finder for {row.name}"
+      title={job.restarts ? `Pointer survived ${job.restarts} restart(s)` : 'Pointer search not finished'}
+      onclick={() => onpointer(row.id)}
+      ondblclick={(e) => e.stopPropagation()}
+    >
+      <Icon name="pointer" />
+    </button>
+  {/if}
+{/snippet}
+
 {#snippet cell(row: ListRow, field: Field, placeholder: string)}
-  <td ondblclick={() => edit(row, field)} class:mono={field === 'value'} title="Double-click to edit">
+  <td ondblclick={() => edit(row, field)} class={['edit-' + field, { mono: field === 'value' }]} title="Double-click to edit">
     {#if editing?.id === row.id && editing.field === field}
-      <input use:focus aria-label={field} bind:value={draft} onkeydown={(e) => keys(e, row)} onblur={() => commit(row)} />
+      <input
+        class="editor"
+        use:focus
+        aria-label={field}
+        bind:value={draft}
+        oninput={() => (touched = true)}
+        onkeydown={(e) => keys(e, row)}
+        onblur={() => commit(row)}
+      />
+    {:else if mirrored(row, field)}
+      <!-- Looks selected until typing starts, then shows what will be written. -->
+      <span class="mirror">{#if touched}{draft}{:else}<mark>{row[field]}</mark>{/if}</span>
     {:else if row[field]}
+      {#if field === 'name'}{@render marker(row)}{/if}
+      {#if field === 'group'}<span class="swatch" style:background={hue(row.group)}></span>{/if}
       {#if field === 'value' && flagged.includes(row.id)}<Unlikely />{/if}{row[field]}
     {:else}
       <span class="dim">{placeholder}</span>
@@ -151,12 +344,33 @@
   </td>
 {/snippet}
 
-<section class="panel" class:dropping aria-label="Address list" ondragover={dragOver} ondragleave={dragLeave} ondrop={drop}>
+<!-- Not while editing: the click that closes the box must not drop who it writes to. -->
+<svelte:window onpointerdown={(e) => !editing && onEmptySpace(e) && (selected = [])} onkeydown={listKeys} oncopy={onCopy} onpaste={onPaste} />
+
+<section
+  class="panel"
+  class:dropping
+  aria-label="Address list"
+  ondragover={dragOver}
+  ondragleave={dragLeave}
+  ondrop={drop}
+  onpointerdowncapture={() => (pane.last = 'list')}
+>
   <div class="panel-head">
-    Address list
-    {#if chosen.length > 1}<span class="count">{chosen.length} selected: edits apply to all</span>{/if}
+    <h2>Saved</h2>
+    <!-- One line always: a taller heading would move the rows mid double-click. -->
+    {#if chosen.length > 1}
+      <span class="count" title="Edits apply to all of them">{chosen.length} selected</span>
+    {/if}
     <span class="spacer"></span>
-    <button disabled={!attached} onclick={() => (adding = !adding)}>+ Add address</button>
+    <button
+      disabled={!attached || chosen.length !== 1}
+      title="Select one saved value, then find a pointer that survives restarts"
+      onclick={() => onpointer(chosen[0])}
+    >
+      <Icon name="pointer" />Find pointer
+    </button>
+    <button disabled={!attached} onclick={() => (adding = !adding)}><Icon name="plus" />Add address</button>
   </div>
 
   {#if adding}
@@ -174,22 +388,29 @@
   {/if}
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <div class="table-wrap" tabindex="0" role="region" aria-label="Saved addresses" bind:this={wrap} onkeydown={listKeys}>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Saved addresses" oncontextmenu={(e) => openMenu(e)}>
     <table>
       <thead>
         <tr>
-          <th style="width: 58px">Freeze</th>
-          <th style="width: 20%">Name</th>
-          <th style="width: 12%">Group</th>
-          <th>Address</th>
-          <th style="width: 80px">Type</th>
-          <th style="width: 18%">Value</th>
-          <th style="width: 34px"></th>
+          <th class="freeze" title="Freeze"><Icon name="frozen" /></th>
+          <SortHeader label="Name" column="name" width="19%" class="c-name" {order} onsort={sortBy} />
+          <SortHeader label="Group" column="group" width="14%" class="c-group" {order} onsort={sortBy} />
+          <SortHeader label="Address" column="location" class="wide" {order} onsort={sortBy} />
+          <SortHeader label="Type" column="valueType" width="78px" class="wide" {order} onsort={sortBy} />
+          <SortHeader label="Value" column="value" width="19%" class="c-value" {order} onsort={sortBy} />
+          <th class="bound">Keys</th>
+          <th class="remove"></th>
         </tr>
       </thead>
       <tbody>
-        {#each entries as row, i (row.id)}
-          <tr class:selected={chosen.includes(row.id)} onclick={(e) => select(e, i)}>
+        {#each shown as row, i (row.id)}
+          <tr
+            class:selected={chosen.includes(row.id)}
+            class:frozen={row.frozen}
+            title={row.address ? `${row.location}, ${typeLabel(row.valueType)}` : `${row.location} (not available)`}
+            onclick={(e) => select(e, i)}
+            oncontextmenu={(e) => openMenu(e, row)}
+          >
             <td>
               <input
                 type="checkbox"
@@ -204,32 +425,85 @@
             </td>
             {@render cell(row, 'name', 'unnamed')}
             {@render cell(row, 'group', '—')}
-            <td class="mono" title={row.address ? `Now at ${row.address}` : 'Does not resolve'}>
+            <td class="mono wide" title={row.address ? `Now at ${row.address}` : 'Does not resolve'}>
               {#if row.stale}
                 <span class="dim" title="From an earlier run of the game">{row.location} (old)</span>
               {:else}
                 <span class:static={!/^[0-9A-F]+$/.test(row.location)}>{row.location}</span>
               {/if}
             </td>
-            <td class="dim">{typeLabel(row.valueType)}</td>
+            <td class="dim wide">{typeLabel(row.valueType)}</td>
             {@render cell(row, 'value', '')}
-            <td><button class="ghost" aria-label="Remove {row.name}" onclick={() => remove(targets(row))}>✕</button></td>
+            <td class="bound">
+              {#each boundKeys[row.id] ?? [] as label (label)}<kbd>{label}</kbd>{/each}
+            </td>
+            <td class="remove">
+              <button class="ghost danger" aria-label="Remove {row.name}" onclick={() => remove(targets(row))}>
+                <Icon name="close" size={12} />
+              </button>
+            </td>
           </tr>
         {/each}
       </tbody>
     </table>
     {#if !entries.length}
-      <div class="empty">Drag scan results here, or double-click one.</div>
+      <div class="empty">Nothing saved. Drag a scan result here, or double-click one.</div>
     {/if}
   </div>
-  <div style="height: 8px; flex: none"></div>
 </section>
 
+{#if menu}<ContextMenu {menu} onclose={() => (menu = null)} />{/if}
+
 <style>
-  .dropping { border-color: var(--accent); background: #58a6ff14; }
-  .count { color: var(--accent); text-transform: none; letter-spacing: 0; }
-  form { display: flex; gap: 6px; padding: 0 8px 8px; }
-  form input { flex: 1; }
+  .panel { flex: 1; container-type: inline-size; border: 1px solid transparent; }
+  .dropping { border-color: var(--course); background: #e45cc01c; }
+  .count { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--live); }
+  form { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 8px; }
+  form input { flex: 1 1 100px; }
   form input.short { flex: 0 0 70px; }
-  td input:not([type='checkbox']) { width: 100%; padding: 0 4px; }
+  .freeze { width: 38px; }
+  .bound { width: 74px; }
+  .remove { width: 36px; padding-inline: 4px; text-overflow: clip; }
+  /* The editor and its copies stay readable on a selected (yellow) row, and keep
+     the row's height. */
+  tbody td input.editor,
+  tbody td .mirror {
+    display: block;
+    width: 100%;
+    height: 22px;
+    margin-block: -2px;
+    padding: 0 4px;
+    overflow: hidden;
+    line-height: 20px;
+    background: var(--deep);
+    color: var(--text);
+    border: 1px solid var(--course);
+    border-radius: 2px;
+    outline: none;
+  }
+  tbody td input.editor { box-shadow: 0 0 0 1px var(--course); }
+  tbody td .mirror mark { background: var(--course); color: var(--on-course); }
+  tr.frozen:not(.selected) :global(.edit-value) { color: var(--water); }
+  .edit-value { font-size: 14px; }
+  tbody td button.marker { padding: 0; margin: -2px 5px -2px -2px; vertical-align: middle; color: var(--course); }
+  tbody td button.marker.proven { color: var(--good); }
+  tbody tr.selected td button.marker { color: var(--on-live); }
+  tbody td button.marker:hover:not(:disabled) { background: transparent; }
+  .swatch { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  kbd { display: inline-block; min-width: 19px; margin-right: 3px; padding: 0 4px; text-align: center; border: 1px solid currentColor; border-radius: 3px; font: 600 11px var(--mono); }
+
+  /* In a narrow column the address and type move into each row's tooltip. */
+  @container (max-width: 640px) {
+    .panel :global(.wide) { display: none; }
+    .panel :global(th.c-name) { width: 24% !important; }
+    .panel :global(th.c-group) { width: 23% !important; }
+    .panel :global(th.c-value) { width: auto !important; }
+    th, td { padding-inline: 7px; }
+    .bound { width: 48px; }
+    .freeze { width: 32px; }
+    .remove { width: 32px; padding-inline: 2px; }
+  }
+  @container (max-width: 360px) {
+    .bound { display: none; }
+  }
 </style>

@@ -29,6 +29,8 @@ interface Settings {
   /** The keys that make the value go up and down. */
   auto: Record<Preset, { up: Key | null; down: Key | null }>;
   preset: Preset;
+  /** Let the app press the movement keys. */
+  walk: boolean;
 }
 
 const defaults = (): Settings => ({
@@ -44,6 +46,7 @@ const defaults = (): Settings => ({
     custom: { up: null, down: null },
   },
   preset: 'x',
+  walk: false,
 });
 
 const STORE = 'refresh.keys';
@@ -56,6 +59,7 @@ function load(): Settings {
       hotkeys: { ...base.hotkeys, ...saved.hotkeys },
       auto: { ...base.auto, ...saved.auto },
       preset: saved.preset ?? base.preset,
+      walk: saved.walk ?? base.walk,
     };
   } catch {
     return base;
@@ -75,7 +79,7 @@ export function saveSettings() {
 /** True while a button is waiting for the user to press a key. */
 export const capture = $state({ active: false });
 
-export function keyLabel(key: Key | null) {
+export function keyLabel(key: (Pick<Key, 'label'> & Partial<Key>) | null) {
   if (!key) return 'Not set';
   return [key.ctrl && 'Ctrl', key.shift && 'Shift', key.alt && 'Alt', key.label].filter(Boolean).join('+');
 }
@@ -90,6 +94,20 @@ export function keyFromEvent(event: KeyboardEvent, withModifiers: boolean): Key 
     shift: withModifiers && event.shiftKey,
     alt: withModifiers && event.altKey,
   };
+}
+
+/** The arrow keys move a character too, so they always count for positions. */
+export function autoKeys(preset: Preset): { up: Key[]; down: Key[] } {
+  const { up, down } = settings.auto[preset];
+  const arrows = {
+    x: { up: plain(0x27, 'Arrow Right'), down: plain(0x25, 'Arrow Left') },
+    y: { up: plain(0x26, 'Arrow Up'), down: plain(0x28, 'Arrow Down') },
+    custom: null,
+  }[preset];
+  // The chosen key goes first: it is the one pressed by "walk for me".
+  const list = (chosen: Key | null, arrow: Key | undefined) =>
+    chosen ? [{ ...chosen }, ...(arrow && arrow.vk !== chosen.vk ? [arrow] : [])] : [];
+  return { up: list(up, arrows?.up), down: list(down, arrows?.down) };
 }
 
 export const matches = (key: Key | null, event: KeyboardEvent) =>

@@ -5,9 +5,12 @@
 //!
 //! Commands on stdin (one per line, each answered with one JSON line):
 //!   info | move <dx> <dy> | health <n> | gold <n> | respawn | exit
+//!
+//! `testbed <MB>` also fills that much memory with objects pointing at each
+//! other, to try the pointer finder at the size of a real game.
 
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[repr(C)]
 struct Player {
@@ -29,6 +32,40 @@ struct World {
 }
 
 static GAME: AtomicPtr<World> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Fixed pointers into the ballast, as a game's many managers would be.
+static ROOTS: [AtomicUsize; 4096] = [const { AtomicUsize::new(0) }; 4096];
+
+type Filler = Box<[u64; 64]>;
+
+/// About one slot in eight points at another object; a few point at the game.
+fn ballast(megabytes: usize, seed: u64, game: [u64; 2]) -> Vec<Filler> {
+    let mut state = seed | 1;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut objects: Vec<Filler> = (0..megabytes * 2048).map(|_| Box::new([0; 64])).collect();
+    let addresses: Vec<u64> = objects.iter().map(|o| o.as_ptr() as u64).collect();
+    let count = addresses.len().max(1) as u64;
+    for (i, object) in objects.iter_mut().enumerate() {
+        for slot in object.iter_mut().skip(2).step_by(8) {
+            *slot = addresses[(random() % count) as usize];
+        }
+        if i % 500 == 0 {
+            object[3] = game[i / 500 % 2];
+        }
+    }
+    for root in ROOTS.iter().take(addresses.len()) {
+        root.store(
+            addresses[(random() % count) as usize] as usize,
+            Ordering::SeqCst,
+        );
+    }
+    objects
+}
 
 fn new_player(x: f32, y: f32, health: i32, gold: i64) -> *mut Player {
     let mut name = [0u16; 16];
@@ -63,6 +100,11 @@ fn main() {
         player: new_player(12.5, -3.25, 100, 5000),
     }));
     GAME.store(world, Ordering::SeqCst);
+
+    let megabytes = std::env::args().nth(1).and_then(|a| a.parse().ok());
+    // SAFETY: `world` was just made from a live box.
+    let game = [world as u64, unsafe { (*world).player } as u64];
+    let filler = ballast(megabytes.unwrap_or(0), seed as u64, game);
 
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -103,7 +145,7 @@ fn main() {
         }
         report(&mut out);
     }
-    std::hint::black_box(&junk);
+    std::hint::black_box((&junk, &filler, &ROOTS[0]));
 }
 
 fn report(out: &mut impl Write) {

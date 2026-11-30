@@ -3,7 +3,7 @@
 
 use crate::state::{lock, App};
 use engine::auto::{AutoScan, Direction, Movement, Outcome};
-use engine::input::{foreground_pid, Key};
+use engine::input::{foreground_pid, Key, Press};
 use engine::Compare;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -12,6 +12,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
 const POLL: Duration = Duration::from_millis(8);
+/// How long "walk for me" holds a key for each step.
+const STEP: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Deserialize)]
 pub struct Hotkey {
@@ -23,18 +25,34 @@ pub struct Hotkey {
 #[derive(Default)]
 pub struct Controls {
     hotkeys: Mutex<Vec<Hotkey>>,
-    /// The (value goes up, value goes down) keys while auto scan runs.
-    auto_keys: Mutex<Option<(Key, Key)>>,
+    /// The keys that make the value go up and down, while auto scan runs.
+    auto_keys: Mutex<Option<AutoKeys>>,
     movement: Mutex<Movement>,
     /// Bumped to stop the running auto scan.
     generation: AtomicU64,
+}
+
+#[derive(Clone)]
+struct AutoKeys {
+    up: Vec<Key>,
+    down: Vec<Key>,
+}
+
+fn name(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Idle => "idle",
+        Direction::Up => "up",
+        Direction::Down => "down",
+        Direction::Paused => "paused",
+    }
 }
 
 /// Tells the front end about the auto scan.
 #[derive(Clone, PartialEq, Serialize)]
 struct AutoEvent {
     state: &'static str,
-    direction: &'static str,
+    /// The filter that ran, when `state` is "narrowed".
+    filter: &'static str,
     count: u64,
     error: Option<String>,
 }
@@ -42,20 +60,30 @@ struct AutoEvent {
 pub fn spawn_watcher(app: Arc<App>, handle: AppHandle) {
     std::thread::spawn(move || {
         let mut held: Vec<String> = Vec::new();
+        let mut shown = None;
         loop {
             std::thread::sleep(POLL);
             let game = lock(&app.process).as_ref().map(|p| p.pid);
             let focused = foreground_pid();
             let in_game = game == Some(focused);
 
-            if let Some((up, down)) = *lock(&app.controls.auto_keys) {
-                let direction = match (in_game, up.is_held(), down.is_held()) {
+            let auto_keys = lock(&app.controls.auto_keys).clone();
+            if let Some(keys) = auto_keys {
+                let any = |list: &[Key]| list.iter().any(|k| k.is_held());
+                let direction = match (in_game, any(&keys.up), any(&keys.down)) {
                     (false, _, _) | (true, true, true) => Direction::Paused,
                     (true, true, false) => Direction::Up,
                     (true, false, true) => Direction::Down,
                     (true, false, false) => Direction::Idle,
                 };
                 lock(&app.controls.movement).update(direction);
+                // Shown live, even while a pass is running.
+                if shown != Some(direction) {
+                    let _ = handle.emit("movement", name(direction));
+                    shown = Some(direction);
+                }
+            } else {
+                shown = None;
             }
 
             let hotkeys = lock(&app.controls.hotkeys).clone();
@@ -99,11 +127,12 @@ pub fn stop_auto(app: State<Arc<App>>) {
 pub async fn start_auto(
     app: State<'_, Arc<App>>,
     handle: AppHandle,
-    up: Key,
-    down: Key,
+    up: Vec<Key>,
+    down: Vec<Key>,
+    walk: bool,
 ) -> Result<(), String> {
     let app = app.inner().clone();
-    if up.vk == down.vk {
+    if up.is_empty() || down.is_empty() || up.iter().any(|u| down.iter().any(|d| u.vk == d.vk)) {
         return Err("Choose two different keys".into());
     }
     stop(&app);
@@ -116,12 +145,30 @@ pub async fn start_auto(
     let generation = app.controls.generation.load(SeqCst);
     // Forget what happened before; the epoch keeps counting up.
     lock(&app.controls.movement).update(Direction::Paused);
-    *lock(&app.controls.auto_keys) = Some((up, down));
-    std::thread::spawn(move || run(&app, &handle, generation));
+    // "Walk for me" presses the first key of each list.
+    let steps = walk.then(|| (up[0], down[0]));
+    *lock(&app.controls.auto_keys) = Some(AutoKeys { up, down });
+    std::thread::spawn(move || run(&app, &handle, generation, steps));
     Ok(())
 }
 
-fn run(app: &App, handle: &AppHandle, generation: u64) {
+/// Presses one movement key briefly, if the game has focus.
+fn take_step(app: &App, key: Key) -> bool {
+    let game = lock(&app.process).as_ref().map(|p| p.pid);
+    if game != Some(foreground_pid()) {
+        return false;
+    }
+    {
+        let _press = Press::new(key);
+        std::thread::sleep(STEP);
+    }
+    // Let the watcher see the release before the next pass looks.
+    std::thread::sleep(Duration::from_millis(30));
+    true
+}
+
+fn run(app: &App, handle: &AppHandle, generation: u64, steps: Option<(Key, Key)>) {
+    let mut step_up = true;
     let current = || app.controls.generation.load(SeqCst) == generation;
     let movement = || *lock(&app.controls.movement);
     let mut auto = AutoScan::default();
@@ -147,12 +194,13 @@ fn run(app: &App, handle: &AppHandle, generation: u64) {
         if !current() {
             break;
         }
-        let direction = match movement().direction {
-            Direction::Idle => "idle",
-            Direction::Up => "up",
-            Direction::Down => "down",
-            Direction::Paused => "paused",
+        let filter = match &result {
+            Ok(Outcome::Narrowed(Compare::Increased)) => "increased",
+            Ok(Outcome::Narrowed(Compare::Decreased)) => "decreased",
+            Ok(Outcome::Narrowed(Compare::Unchanged)) => "unchanged",
+            _ => "",
         };
+        let at_rest = filter == "unchanged";
         let (state, pause) = match &result {
             Ok(Outcome::Waiting) => ("waiting", 30),
             Ok(Outcome::Refreshed) => ("refreshed", 150),
@@ -165,7 +213,7 @@ fn run(app: &App, handle: &AppHandle, generation: u64) {
         let failed = result.is_err();
         let event = AutoEvent {
             state,
-            direction,
+            filter,
             count,
             error: result.err(),
         };
@@ -180,5 +228,12 @@ fn run(app: &App, handle: &AppHandle, generation: u64) {
         }
         // Gives the value time to change, and lets the result list be read.
         std::thread::sleep(Duration::from_millis(pause));
+        // Only step off from a confirmed standstill, one way then the other, so
+        // the character stays about where it started.
+        if let Some((up, down)) = steps.filter(|_| at_rest && current()) {
+            if take_step(app, if step_up { up } else { down }) {
+                step_up = !step_up;
+            }
+        }
     }
 }

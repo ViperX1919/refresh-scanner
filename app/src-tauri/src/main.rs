@@ -1,7 +1,9 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod binds;
 mod commands;
+mod finder;
 mod keys;
 mod state;
 
@@ -17,6 +19,7 @@ fn main() {
         .manage(app)
         .setup(|tauri_app| {
             let app = tauri_app.state::<Arc<state::App>>().inner().clone();
+            binds::spawn(app.clone(), tauri_app.handle().clone());
             keys::spawn_watcher(app, tauri_app.handle().clone());
             Ok(())
         })
@@ -28,20 +31,37 @@ fn main() {
             commands::first_scan,
             commands::next_scan,
             commands::new_scan,
+            commands::ignore_results,
             commands::cancel_scan,
             commands::scan_progress,
             commands::results,
             commands::list_add,
             commands::list_add_manual,
+            commands::list_add_neighbour,
             commands::list_entries,
             commands::list_edit,
             commands::list_set_group,
             commands::list_remove,
             commands::list_set_value,
             commands::list_freeze,
+            commands::list_copy,
+            commands::list_copy_results,
+            commands::list_paste,
+            binds::get_binds,
+            binds::set_binds,
+            binds::set_bind_on,
             keys::set_hotkeys,
             keys::start_auto,
             keys::stop_auto,
+            finder::pointer_start,
+            finder::pointer_running,
+            finder::pointer_cancel,
+            finder::pointer_jobs,
+            finder::pointer_check,
+            finder::pointer_confirm,
+            finder::pointer_undo,
+            finder::pointer_list,
+            finder::pointer_add,
         ])
         .build(tauri::generate_context!())
         .expect("failed to start the application")
@@ -49,6 +69,11 @@ fn main() {
             // The process exits without dropping state, so delete scan files here.
             if let tauri::RunEvent::Exit = event {
                 on_exit.progress.cancel.store(true, Ordering::Relaxed);
+                on_exit
+                    .finder
+                    .progress
+                    .cancel
+                    .store(true, Ordering::Relaxed);
                 *state::lock(&on_exit.scanner) = None;
             }
         });

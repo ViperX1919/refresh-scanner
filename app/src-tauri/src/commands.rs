@@ -1,10 +1,11 @@
 //! Commands called by the web front end. Addresses cross the boundary as hex text.
 
 use crate::keys;
-use crate::state::{lock, App, List};
+use crate::state::{lock, App, List, Sorted};
+use engine::scan::SORT_LIMIT;
 use engine::table::{Entry, Location, Table};
-use engine::{Compare, Module, Process, ProcessInfo, ScanOptions, Scanner, ValueType};
-use serde::Serialize;
+use engine::{Compare, Hit, Module, Process, ProcessInfo, ScanOptions, Scanner, SortBy, ValueType};
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, TryLockError};
 use tauri::State;
@@ -66,6 +67,7 @@ fn switch_to(app: &App, process: Option<Process>) -> Result<()> {
     };
     keys::stop(app);
     app.progress.cancel.store(true, Relaxed);
+    app.finder.progress.cancel.store(true, Relaxed);
     let mut scanner = lock(&app.scanner);
     *scanner = None;
     let mut current = lock(&app.process);
@@ -137,7 +139,33 @@ pub async fn next_scan(app: Shared<'_>, compare: Compare) -> Result<ScanState> {
         }
         let scanner = scanner.as_mut().ok_or("Run a first scan")?;
         app.progress.reset();
-        scanner.next(&process, &compare, &app.progress)?;
+        // Cleaning with the wrong limits must not wipe the list.
+        let cleaning = matches!(compare, Compare::Clean { .. });
+        let kept = scanner.next_if(&process, &compare, &app.progress, |count| {
+            !cleaning || count > 0
+        })?;
+        if !kept {
+            return Err("Nothing would be left, so the list was kept".into());
+        }
+        Ok(ScanState {
+            count: scanner.count(),
+        })
+    })
+    .await
+}
+
+/// Drops results the user does not want to see again in this scan.
+#[tauri::command]
+pub async fn ignore_results(app: Shared<'_>, addresses: Vec<String>) -> Result<ScanState> {
+    let app = app.inner().clone();
+    blocking(move || {
+        let mut scanner = lock(&app.scanner);
+        let scanner = scanner.as_mut().ok_or("Run a first scan")?;
+        let addresses = addresses
+            .iter()
+            .map(|a| u64::from_str_radix(a, 16).map_err(|_| format!("'{a}' is not an address")))
+            .collect::<Result<Vec<_>>>()?;
+        scanner.remove(&addresses);
         Ok(ScanState {
             count: scanner.count(),
         })
@@ -171,6 +199,12 @@ pub fn scan_progress(app: Shared) -> f64 {
     (app.progress.done.load(Relaxed) as f64 / total as f64).min(1.0)
 }
 
+#[derive(Clone, Copy, Deserialize)]
+pub struct Order {
+    by: SortBy,
+    descending: bool,
+}
+
 #[derive(Serialize)]
 pub struct Row {
     address: String,
@@ -189,7 +223,12 @@ fn module_text(address: u64, modules: &[Module]) -> Option<String> {
 
 /// One page of scan results with live values. `None` while a scan is running.
 #[tauri::command]
-pub async fn results(app: Shared<'_>, offset: u64, limit: usize) -> Result<Option<Vec<Row>>> {
+pub async fn results(
+    app: Shared<'_>,
+    offset: u64,
+    limit: usize,
+    order: Option<Order>,
+) -> Result<Option<Vec<Row>>> {
     let app = app.inner().clone();
     blocking(move || {
         let guard = match app.scanner.try_lock() {
@@ -203,8 +242,30 @@ pub async fn results(app: Shared<'_>, offset: u64, limit: usize) -> Result<Optio
         let process = app.process()?;
         let modules = process.modules().unwrap_or_default();
         let ty = scanner.value_type;
-        let rows = scanner
-            .hits(offset, limit.min(1000))?
+        let limit = limit.min(1000);
+        // Too many results are shown in address order.
+        let hits = match order.filter(|_| scanner.count() <= SORT_LIMIT) {
+            Some(order) => {
+                let key = (scanner.revision(), order.by, order.descending);
+                let mut sorted = lock(&app.sorted);
+                if sorted.as_ref().is_none_or(|s| s.key != key) {
+                    *sorted = Some(Sorted {
+                        key,
+                        hits: scanner.sorted(&process, order.by, order.descending)?,
+                    });
+                }
+                let all = sorted.iter().flat_map(|s| &s.hits);
+                all.skip(offset as usize)
+                    .take(limit)
+                    .map(|h| Hit {
+                        address: h.address,
+                        previous: h.previous.clone(),
+                    })
+                    .collect()
+            }
+            None => scanner.hits(offset, limit)?,
+        };
+        let rows = hits
             .into_iter()
             .map(|hit| Row {
                 address: format!("{:X}", hit.address),
@@ -257,42 +318,106 @@ fn value_length(ty: ValueType, length: usize) -> usize {
     ty.fixed_size().unwrap_or(length.clamp(1, MAX_LENGTH))
 }
 
-/// Adds scan results (by address) to the saved list.
-#[tauri::command]
-pub async fn list_add(app: Shared<'_>, addresses: Vec<String>) -> Result<()> {
-    let app = app.inner().clone();
+/// Unsaved list entries for scan results given by address.
+fn result_entries(app: &App, addresses: &[String]) -> Result<Vec<Entry>> {
     // Waits for the scanner: the live result refresh holds it for a moment.
-    blocking(move || {
-        let (ty, width) = {
-            let scanner = lock(&app.scanner);
-            let s = scanner.as_ref().ok_or("Run a scan first")?;
-            (s.value_type, s.width())
-        };
-        let process = app.process()?;
-        let modules = process.modules()?;
-        let mut list = lock(&app.list);
-        for text in addresses {
-            let location = parse_location(&text, &process, &modules)?;
-            if list
-                .table
-                .entries
-                .iter()
-                .any(|e| e.location == location && e.value_type == ty)
-            {
-                continue;
-            }
-            list.table.add(Entry {
+    let (ty, width) = {
+        let scanner = lock(&app.scanner);
+        let s = scanner.as_ref().ok_or("Run a scan first")?;
+        (s.value_type, s.width())
+    };
+    let process = app.process()?;
+    let modules = process.modules()?;
+    addresses
+        .iter()
+        .map(|text| {
+            Ok(Entry {
                 id: 0,
                 name: "New value".into(),
                 group: String::new(),
-                location,
+                location: parse_location(text, &process, &modules)?,
                 value_type: ty,
                 length: width,
-            });
+                backups: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+/// Adds scan results to the saved list, leaving out ones already there.
+/// Returns the id each address has in the list.
+#[tauri::command]
+pub async fn list_add(app: Shared<'_>, addresses: Vec<String>) -> Result<Vec<u64>> {
+    let app = app.inner().clone();
+    blocking(move || {
+        let entries = result_entries(&app, &addresses)?;
+        let mut list = lock(&app.list);
+        let mut ids = Vec::new();
+        for entry in entries {
+            let there = list
+                .table
+                .entries
+                .iter()
+                .find(|e| e.location == entry.location && e.value_type == entry.value_type)
+                .map(|e| e.id);
+            ids.push(there.unwrap_or_else(|| list.table.add(entry)));
         }
-        save(&list)
+        save(&list)?;
+        Ok(ids)
     })
     .await
+}
+
+/// Adds the value beside a saved one, reached the same way. Returns its id,
+/// or that of the entry already pointing there.
+#[tauri::command]
+pub fn list_add_neighbour(app: Shared, id: u64, direction: i64) -> Result<u64> {
+    let mut list = lock(&app.list);
+    let entry = list
+        .table
+        .get(id)
+        .ok_or("That entry is gone")?
+        .neighbour(direction.signum());
+    let there = list
+        .table
+        .entries
+        .iter()
+        .find(|e| e.location == entry.location && e.value_type == entry.value_type)
+        .map(|e| e.id);
+    let id = there.unwrap_or_else(|| list.table.add(entry));
+    save(&list)?;
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn list_copy(app: Shared, ids: Vec<u64>) {
+    let mut list = lock(&app.list);
+    list.copied = ids
+        .iter()
+        .filter_map(|&id| list.table.get(id).cloned())
+        .collect();
+}
+
+#[tauri::command]
+pub async fn list_copy_results(app: Shared<'_>, addresses: Vec<String>) -> Result<()> {
+    let app = app.inner().clone();
+    blocking(move || {
+        let entries = result_entries(&app, &addresses)?;
+        lock(&app.list).copied = entries;
+        Ok(())
+    })
+    .await
+}
+
+/// Adds what was copied as new entries, even if the same address is already
+/// listed. Returns their ids.
+#[tauri::command]
+pub fn list_paste(app: Shared) -> Result<Vec<u64>> {
+    let mut list = lock(&app.list);
+    let copied = list.copied.clone();
+    let ids = copied.into_iter().map(|e| list.table.add(e)).collect();
+    save(&list)?;
+    Ok(ids)
 }
 
 #[tauri::command]
@@ -314,6 +439,7 @@ pub fn list_add_manual(
         location,
         value_type,
         length: value_length(value_type, length),
+        backups: Vec::new(),
     });
     save(&list)
 }
@@ -349,7 +475,7 @@ pub async fn list_entries(app: Shared<'_>) -> Result<Vec<ListRow>> {
             .entries
             .iter()
             .map(|e| {
-                let address = e.location.resolve(&process, &modules);
+                let address = e.resolve(&process, &modules);
                 ListRow {
                     id: e.id,
                     name: e.name.clone(),
@@ -393,14 +519,20 @@ pub fn list_set_group(app: Shared, ids: Vec<u64>, group: String) -> Result<()> {
 pub fn list_remove(app: Shared, ids: Vec<u64>) -> Result<()> {
     let mut list = lock(&app.list);
     list.frozen.retain(|id, _| !ids.contains(id));
-    list.table.entries.retain(|e| !ids.contains(&e.id));
-    save(&list)
+    list.table.remove(&ids);
+    let saved = save(&list);
+    // Unlocked first: a check on a big search can take a moment.
+    let table = list.path.clone();
+    drop(list);
+    if let Some(table) = table {
+        app.finder.remove(&table, &ids);
+    }
+    saved
 }
 
 fn resolve_entry(process: &Process, list: &List, id: u64) -> Result<(u64, ValueType, usize)> {
     let entry = list.table.get(id).ok_or("That entry is gone")?;
     let address = entry
-        .location
         .resolve(process, &process.modules()?)
         .ok_or("This address is not valid in the running game")?;
     Ok((address, entry.value_type, entry.length))
