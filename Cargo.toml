@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/testbed", "app/src-tauri"]
+
+[profile.dev.package.engine]
+opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,15 @@
+//! Memory scanning engine. User mode only: it reads and writes through the normal
+//! Windows APIs and never injects code into the target.
+
+pub mod auto;
+pub mod input;
+pub mod process;
+pub mod scan;
+pub mod table;
+pub mod value;
+
+pub use process::{Module, Process, ProcessInfo, Region};
+pub use scan::{Compare, Hit, Progress, ScanOptions, Scanner};
+pub use value::{Pattern, ValueType};
+
+pub type Result<T> = std::result::Result<T, String>;

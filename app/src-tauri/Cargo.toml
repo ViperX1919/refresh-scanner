@@ -1,0 +1,12 @@
+[package]
+name = "refresh"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+engine = { path = "../../crates/engine" }
+serde = { version = "1.0.229", features = ["derive"] }
+tauri = { version = "2.13.0", features = [] }
