@@ -9,6 +9,8 @@
     right: 'M6 3.5 10.5 8 6 12.5',
     down: 'M8 2.5v10M3.5 8.5 8 13l4.5-4.5',
     plus: 'M8 3v10M3 8h10',
+    // A paper plane.
+    fly: 'M14.5 1.5 1.5 7l5 2.5 2.5 5zM6.5 9.5l8-8',
     increased: 'M8 3.5 14 12.5H2z',
     decreased: 'M8 12.5 2 3.5h12z',
     unchanged: 'M3 6h10M3 10h10',

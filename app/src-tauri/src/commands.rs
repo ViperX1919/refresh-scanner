@@ -3,10 +3,11 @@
 use crate::keys;
 use crate::state::{lock, App, List, Sorted};
 use engine::scan::SORT_LIMIT;
+use engine::surround::{self, Surround};
 use engine::table::{Entry, Location, Table};
 use engine::{Compare, Hit, Module, Process, ProcessInfo, ScanOptions, Scanner, SortBy, ValueType};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, TryLockError};
 use tauri::State;
 
@@ -66,6 +67,8 @@ fn switch_to(app: &App, process: Option<Process>) -> Result<()> {
         None => List::default(),
     };
     keys::stop(app);
+    *lock(&app.debugger) = None;
+    app.autofind.cancel();
     app.progress.cancel.store(true, Relaxed);
     app.finder.progress.cancel.store(true, Relaxed);
     let mut scanner = lock(&app.scanner);
@@ -339,6 +342,7 @@ fn result_entries(app: &App, addresses: &[String]) -> Result<Vec<Entry>> {
                 value_type: ty,
                 length: width,
                 backups: Vec::new(),
+                surround: None,
             })
         })
         .collect()
@@ -440,6 +444,7 @@ pub fn list_add_manual(
         value_type,
         length: value_length(value_type, length),
         backups: Vec::new(),
+        surround: None,
     });
     save(&list)
 }
@@ -457,8 +462,118 @@ pub struct ListRow {
     value_type: ValueType,
     value: String,
     frozen: bool,
-    /// A raw address saved from an earlier run of the game.
+    /// A raw address that no longer leads to the value.
     stale: bool,
+    /// What lies around it was kept, so it can be searched for again.
+    can_refind: bool,
+}
+
+/// How often the surroundings of saved values are looked at.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Remembers what lies around each saved raw address, and gives up the bytes
+/// seen to change, so the value can be found again after its address moves.
+fn watch_surroundings(list: &mut List, process: &Process) {
+    if list.watched.is_some_and(|at| at.elapsed() < WATCH_EVERY) {
+        return;
+    }
+    list.watched = Some(std::time::Instant::now());
+    let mut changed = false;
+    for entry in &mut list.table.entries {
+        let Location::Absolute { address, session } = entry.location else {
+            continue;
+        };
+        if session != process.session {
+            continue;
+        }
+        match &mut entry.surround {
+            None => {
+                entry.surround =
+                    Surround::capture(process, address, entry.length, entry.value_type.alignment());
+                changed |= entry.surround.is_some();
+            }
+            Some(s) if s.holds(process, address) => {
+                if let Some(window) = s.read(process, address) {
+                    changed |= s.learn(&window);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if changed {
+        let _ = save(list);
+    }
+}
+
+/// Searches the game's memory again for saved values whose address has gone,
+/// by what lay around them. Returns what happened, in words.
+#[tauri::command]
+pub async fn list_refind(app: Shared<'_>, ids: Vec<u64>) -> Result<String> {
+    let app = app.inner().clone();
+    blocking(move || {
+        let process = app.process()?;
+        let modules = process.modules().unwrap_or_default();
+        // (id, what was around it, where it was)
+        let wanted: Vec<(u64, Surround, u64)> = {
+            let list = lock(&app.list);
+            ids.iter()
+                .filter_map(|&id| list.table.get(id))
+                .filter(|e| e.resolve(&process, &modules).is_none())
+                .filter_map(|e| match (&e.location, &e.surround) {
+                    (Location::Absolute { address, .. }, Some(s)) if s.usable() => {
+                        Some((e.id, s.clone(), *address))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        if wanted.is_empty() {
+            return Err(
+                "Nothing to find again. A value needs its surroundings remembered while it still worked, and not to be in place already"
+                    .into(),
+            );
+        }
+        let targets: Vec<&Surround> = wanted.iter().map(|(_, s, _)| s).collect();
+        let results = surround::find(&process, &targets, &AtomicBool::new(false))?;
+
+        let mut list = lock(&app.list);
+        let (mut found, mut several) = (0, 0);
+        for ((id, _, old), matches) in wanted.iter().zip(&results) {
+            let Some((best, others)) = surround::choose(matches, Some(*old)) else {
+                continue;
+            };
+            let Some(entry) = list.table.get_mut(*id) else {
+                continue;
+            };
+            entry.location = Location::Absolute {
+                address: best.address,
+                session: process.session,
+            };
+            if let Some(s) = &mut entry.surround {
+                if let Some(window) = s.read(&process, best.address) {
+                    s.learn(&window);
+                }
+            }
+            found += 1;
+            several += usize::from(others > 0);
+            // What was held for the old address must not go to the new one.
+            list.frozen.remove(id);
+        }
+        save(&list)?;
+        let mut message = format!("Found {found} of {} again", wanted.len());
+        if several > 0 {
+            message += &format!(
+                ". {several} had other places that fit as well; the nearest was taken, so check the values"
+            );
+        }
+        if found == 0 {
+            return Err(
+                "Could not find them. Open the same screen in the game and try again".into(),
+            );
+        }
+        Ok(message)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -469,7 +584,8 @@ pub async fn list_entries(app: Shared<'_>) -> Result<Vec<ListRow>> {
             return Ok(Vec::new());
         };
         let modules = process.modules().unwrap_or_default();
-        let list = lock(&app.list);
+        let mut list = lock(&app.list);
+        watch_surroundings(&mut list, &process);
         Ok(list
             .table
             .entries
@@ -487,7 +603,9 @@ pub async fn list_entries(app: Shared<'_>) -> Result<Vec<ListRow>> {
                         .and_then(|a| process.read_bytes(a, e.length))
                         .map_or_else(|| "??".into(), |b| e.value_type.format(&b)),
                     frozen: list.frozen.contains_key(&e.id),
-                    stale: matches!(e.location, Location::Absolute { session, .. } if session != process.session),
+                    stale: matches!(e.location, Location::Absolute { session, .. }
+                        if session != process.session || address.is_none()),
+                    can_refind: e.surround.as_ref().is_some_and(Surround::usable),
                 }
             })
             .collect())

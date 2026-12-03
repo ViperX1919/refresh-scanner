@@ -1,9 +1,11 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autofind;
 mod binds;
 mod commands;
 mod finder;
+mod inspect;
 mod keys;
 mod state;
 
@@ -47,9 +49,19 @@ fn main() {
             commands::list_copy,
             commands::list_copy_results,
             commands::list_paste,
+            commands::list_refind,
+            inspect::memory_view,
+            inspect::watch_start,
+            inspect::watch_state,
+            inspect::watch_stop,
             binds::get_binds,
             binds::set_binds,
             binds::set_bind_on,
+            binds::get_fly,
+            binds::set_fly,
+            binds::set_fly_on,
+            autofind::auto_find_start,
+            autofind::auto_find_stop,
             keys::set_hotkeys,
             keys::start_auto,
             keys::stop_auto,
@@ -69,12 +81,15 @@ fn main() {
             // The process exits without dropping state, so delete scan files here.
             if let tauri::RunEvent::Exit = event {
                 on_exit.progress.cancel.store(true, Ordering::Relaxed);
+                on_exit.autofind.cancel();
                 on_exit
                     .finder
                     .progress
                     .cancel
                     .store(true, Ordering::Relaxed);
                 *state::lock(&on_exit.scanner) = None;
+                // Detach from the game cleanly.
+                *state::lock(&on_exit.debugger) = None;
             }
         });
 }

@@ -2,9 +2,11 @@
 //!
 //! Lock order, to avoid deadlocks: scanner, then process, then table.
 
+use crate::autofind::AutoFind;
 use crate::finder::Finder;
 use crate::keys::Controls;
 use engine::binds::Runner;
+use engine::fly::Flyer;
 use engine::table::{Entry, Table};
 use engine::{Hit, Process, Progress, Scanner, SortBy};
 use std::collections::HashMap;
@@ -27,6 +29,10 @@ pub struct List {
     pub frozen: HashMap<u64, Vec<u8>>,
     /// Which keybind groups are on. Cleared on attach too.
     pub runner: Runner,
+    /// Whether flying is on. Cleared on attach too.
+    pub flyer: Flyer,
+    /// When the surroundings of the saved values were last looked at.
+    pub watched: Option<std::time::Instant>,
     /// Entries copied with Ctrl+C, ready to paste.
     pub copied: Vec<Entry>,
 }
@@ -46,6 +52,9 @@ pub struct App {
     pub list: Mutex<List>,
     pub controls: Controls,
     pub finder: Finder,
+    pub autofind: AutoFind,
+    /// The "what writes this" watch, if one is running.
+    pub debugger: Mutex<Option<engine::debug::Watcher>>,
 }
 
 /// `data/` at the project root when run from the build folder, else next to the exe.
@@ -73,6 +82,8 @@ impl App {
             list: Mutex::new(List::default()),
             controls: Controls::default(),
             finder: Finder::default(),
+            autofind: AutoFind::default(),
+            debugger: Mutex::new(None),
         }
     }
 

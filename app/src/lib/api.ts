@@ -23,7 +23,7 @@ export const isNumber = (t: ValueType) => !['text', 'utf16', 'bytes'].includes(t
 
 export type Compare =
   | { kind: 'exact'; value: string }
-  | { kind: 'between'; min: string; max: string }
+  | { kind: 'between'; min: string; max: string; junk: boolean; zeros: boolean }
   | { kind: 'unknown' | 'changed' | 'unchanged' | 'increased' | 'decreased' }
   | { kind: 'clean'; min: string; max: string; junk: boolean; zeros: boolean };
 
@@ -48,6 +48,8 @@ export interface ProcessInfo {
   pid: number;
   name: string;
   title: string | null;
+  /** Memory in use, in bytes; 0 if unknown. */
+  memory: number;
 }
 
 export interface Status {
@@ -74,6 +76,8 @@ export interface ListRow {
   value: string;
   frozen: boolean;
   stale: boolean;
+  /** What lies around it was kept, so it can be found again. */
+  canRefind: boolean;
 }
 
 export interface AutoEvent {
@@ -114,6 +118,45 @@ export interface BindState {
   on: number[];
 }
 
+/** Which saved values to fly with, and how. `y` is height. */
+export interface Fly {
+  x: number | null;
+  y: number | null;
+  z: number | null;
+  yaw: number | null;
+  pitch: number | null;
+  /** The first of three floats of physics speed, held at zero. */
+  velocity: number | null;
+  /** Distance per second, as typed. */
+  speed: string;
+  radians: boolean;
+  /** Degrees added to the yaw. */
+  turn: number;
+  reverseTurn: boolean;
+  reversePitch: boolean;
+  swapSides: boolean;
+  forward: BoundKey | null;
+  back: BoundKey | null;
+  left: BoundKey | null;
+  right: BoundKey | null;
+  up: BoundKey | null;
+  down: BoundKey | null;
+  boost: BoundKey | null;
+  toggle: BoundKey | null;
+}
+
+export interface FlyState {
+  fly: Fly;
+  on: boolean;
+}
+
+/** Progress of Auto find. */
+export interface FindEvent {
+  message: string;
+  done: boolean;
+  saved: boolean;
+}
+
 /** The pointer search saved for one entry. */
 export interface PointerJob {
   id: number;
@@ -149,7 +192,37 @@ export interface PointerRow {
   agrees: boolean;
 }
 
+export interface Dump {
+  bytes: number[];
+  /** Whether each byte could be read. */
+  readable: boolean[];
+}
+
+/** One place in the program that touched the watched bytes. */
+export interface WatchHit {
+  address: string;
+  /** `Module.dll+1A2B`, if it lies inside one. */
+  place: string | null;
+  count: number;
+  text: string;
+  registers: [string, string][];
+  /** A register that held the start of the object, and how far in the value is. */
+  base: { register: string; value: string; offset: number } | null;
+  fixed: boolean;
+}
+
+export interface WatchState {
+  running: boolean;
+  total: number;
+  error: string | null;
+  hits: WatchHit[];
+}
+
 export const api = {
+  memoryView: (address: string, length: number) => invoke<Dump>('memory_view', { address, length }),
+  watchStart: (address: string, size: number, access: boolean) => invoke<void>('watch_start', { address, size, access }),
+  watchState: () => invoke<WatchState | null>('watch_state'),
+  watchStop: () => invoke<void>('watch_stop'),
   listAddNeighbour: (id: number, direction: -1 | 1) => invoke<number>('list_add_neighbour', { id, direction }),
   pointerList: (id: number, offset: number, limit: number) =>
     invoke<{ total: number; rows: PointerRow[] }>('pointer_list', { id, offset, limit }),
@@ -188,7 +261,13 @@ export const api = {
   listCopy: (ids: number[]) => invoke<void>('list_copy', { ids }),
   listCopyResults: (addresses: string[]) => invoke<void>('list_copy_results', { addresses }),
   listPaste: () => invoke<number[]>('list_paste'),
+  listRefind: (ids: number[]) => invoke<string>('list_refind', { ids }),
   getBinds: () => invoke<BindState>('get_binds'),
   setBinds: (groups: BindGroup[]) => invoke<BindState>('set_binds', { groups }),
   setBindOn: (id: number, on: boolean) => invoke<number[]>('set_bind_on', { id, on }),
+  autoFindStart: () => invoke<void>('auto_find_start'),
+  autoFindStop: () => invoke<void>('auto_find_stop'),
+  getFly: () => invoke<FlyState>('get_fly'),
+  setFly: (fly: Fly) => invoke<FlyState>('set_fly', { fly }),
+  setFlyOn: (on: boolean) => invoke<boolean>('set_fly_on', { on }),
 };

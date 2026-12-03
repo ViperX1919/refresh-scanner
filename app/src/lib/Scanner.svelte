@@ -35,7 +35,7 @@
   } from './keys.svelte';
   import { unlikely } from './outliers';
   import Unlikely from './Unlikely.svelte';
-  import { attempt, showError } from './toast.svelte';
+  import { attempt, showError, showNote } from './toast.svelte';
 
   let {
     attached,
@@ -110,7 +110,7 @@
 
   function describe(how: Compare) {
     if (how.kind === 'exact') return `= ${how.value}`;
-    if (how.kind === 'between') return `${how.min} to ${how.max}`;
+    if (how.kind === 'between') return `${how.min || 'any'} to ${how.max || 'any'}`;
     return how.kind === 'clean' ? 'cleaned' : how.kind;
   }
 
@@ -126,6 +126,9 @@
   let order = $state<Order<Column> | null>(null);
   const sortable = $derived((count ?? 0) <= SORT_LIMIT);
 
+  // A range scan keeps only what fits, so junk and zeros are skipped by default.
+  let rangeJunk = $state(true);
+  let rangeZeros = $state(true);
   let cleanMin = $state('-1000');
   let cleanMax = $state('1000');
   let cleanJunk = $state(true);
@@ -166,7 +169,7 @@
 
   function compare(use: CompareKind): Compare {
     if (use === 'exact') return { kind: use, value };
-    if (use === 'between') return { kind: use, min: value, max };
+    if (use === 'between') return { kind: use, min: value, max, junk: rangeJunk, zeros: rangeZeros };
     return { kind: use };
   }
 
@@ -180,8 +183,17 @@
     const first = count === null;
     try {
       const options = { writable_only: writableOnly, include_mapped: includeMapped, aligned };
-      const how = typeof use === 'object' ? use : compare(use ?? kind);
-      const done = first ? await api.firstScan(valueType, how, options) : await api.nextScan(how);
+      let how = typeof use === 'object' ? use : compare(use ?? kind);
+      let done;
+      try {
+        done = first ? await api.firstScan(valueType, how, options) : await api.nextScan(how);
+      } catch (error) {
+        // Too much memory to keep every value: keep only the ones that look real.
+        if (!first || how.kind !== 'unknown' || !isNumber(valueType) || !String(error).includes('would need')) throw error;
+        showNote('Too much memory to keep every value, so zeros and junk were left out');
+        how = { kind: 'between', min: '', max: '', junk: true, zeros: true };
+        done = await api.firstScan(valueType, how, options);
+      }
       // The process may have been switched while this was running.
       if (mine === version) {
         count = done.count;
@@ -422,9 +434,9 @@
   <section class="controls" aria-label="Scan">
     <div class="bar">
       {#if needsValue}
-        <input class="mono value" aria-label="Value" placeholder={kind === 'between' ? 'From' : 'Value'} bind:value onkeydown={onEnter} />
+        <input class="mono value" aria-label="Value" placeholder={kind === 'between' ? 'From (any)' : 'Value'} bind:value onkeydown={onEnter} />
         {#if kind === 'between'}
-          <input class="mono value" aria-label="Upper value" placeholder="To" bind:value={max} onkeydown={onEnter} />
+          <input class="mono value" aria-label="Upper value" placeholder="To (any)" bind:value={max} onkeydown={onEnter} />
         {/if}
       {/if}
       <select aria-label="Scan type" class="kind" bind:value={kind}>
@@ -445,6 +457,14 @@
         <button class="reset danger" disabled={scanning} onclick={newScan}>New scan</button>
       {/if}
     </div>
+
+    {#if kind === 'between' && isNumber(valueType)}
+      <div class="line">
+        <label class="check"><input type="checkbox" bind:checked={rangeJunk} /> Skip junk (NaN, 1e-41)</label>
+        <label class="check"><input type="checkbox" bind:checked={rangeZeros} /> Skip zeros</label>
+        <span class="dim">Leave From or To blank for no limit</span>
+      </div>
+    {/if}
 
     {#if scanning}
       <div class="progress">

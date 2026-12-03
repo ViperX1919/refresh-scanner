@@ -52,9 +52,17 @@ pub enum Compare {
     Exact {
         value: String,
     },
+    /// Values in a range; a blank limit means none. Unlike an unknown-value
+    /// scan it keeps only what fits, so memory full of zeros and junk does not
+    /// fill the disk.
     Between {
         min: String,
         max: String,
+        /// Also skip NaN, infinity and specks such as 1e-41.
+        #[serde(default)]
+        junk: bool,
+        #[serde(default)]
+        zeros: bool,
     },
     Unknown,
     Changed,
@@ -242,16 +250,31 @@ fn matcher(ty: ValueType, compare: &Compare, width: usize) -> Result<Matcher> {
                 Box::new(move |c, _| pattern.matches(c))
             }
         },
-        Compare::Between { min, max } => match ty {
-            ValueType::F32 | ValueType::F64 => {
-                let (a, b) = (number(min)?, number(max)?);
+        Compare::Between {
+            min,
+            max,
+            junk,
+            zeros,
+        } => {
+            if !ty.is_numeric() {
+                return Err("Range scans need a number type".into());
+            }
+            let (junk, zeros) = (*junk, *zeros);
+            let blank = |t: &str| t.trim().is_empty();
+            if matches!(ty, ValueType::F32 | ValueType::F64) || blank(min) || blank(max) {
+                let limit = |t: &str, none: f64| if blank(t) { Ok(none) } else { number(t) };
+                let (a, b) = (limit(min, f64::NEG_INFINITY)?, limit(max, f64::INFINITY)?);
                 let (lo, hi) = (a.min(b), a.max(b));
                 Box::new(move |c, _| {
-                    let v = ty.as_f64(c);
-                    v >= lo && v <= hi
+                    let v = ty.number(c);
+                    // NaN fails the range; infinity only passes an open one.
+                    let speck = v != 0.0 && v.abs() < SPECK;
+                    v >= lo
+                        && v <= hi
+                        && !(junk && (speck || v.is_infinite()))
+                        && !(zeros && v == 0.0)
                 })
-            }
-            _ if ty.is_numeric() => {
+            } else {
                 let (mut lo, mut hi) = (ty.encode(min)?, ty.encode(max)?);
                 if ty.order(&lo, &hi) == Some(Ordering::Greater) {
                     std::mem::swap(&mut lo, &mut hi);
@@ -259,10 +282,10 @@ fn matcher(ty: ValueType, compare: &Compare, width: usize) -> Result<Matcher> {
                 Box::new(move |c, _| {
                     ty.order(c, &lo) != Some(Ordering::Less)
                         && ty.order(c, &hi) != Some(Ordering::Greater)
+                        && !(zeros && ty.number(c) == 0.0)
                 })
             }
-            _ => return Err("Range scans need a number type".into()),
-        },
+        }
         Compare::Unknown | Compare::Refresh => Box::new(|_, _| true),
         Compare::Clean {
             min,
@@ -457,7 +480,7 @@ impl Scanner {
         let total: u64 = regions.iter().map(|r| r.size).sum();
         if matches!(compare, Compare::Unknown) && total > options.max_disk_bytes {
             return Err(format!(
-                "An unknown-value scan would need {} MB of disk, above the {} MB limit",
+                "An unknown-value scan would need {} MB of disk, above the {} MB limit. A Between scan keeps only values in a range (leave a side blank for no limit), so it needs far less",
                 total >> 20,
                 options.max_disk_bytes >> 20
             ));
@@ -824,5 +847,32 @@ mod tests {
             panic!("expected dense");
         };
         assert_eq!(mask_offsets(&mask, 4).collect::<Vec<_>>(), offsets);
+    }
+
+    fn range(ty: ValueType, min: &str, max: &str, junk: bool, zeros: bool) -> Matcher {
+        let compare = Compare::Between {
+            min: min.into(),
+            max: max.into(),
+            junk,
+            zeros,
+        };
+        matcher(ty, &compare, 4).unwrap()
+    }
+
+    #[test]
+    fn a_range_can_leave_out_zeros_junk_and_a_side() {
+        let f = |v: f32| v.to_le_bytes();
+        let all = range(ValueType::F32, "-100", "100", false, false);
+        assert!(all(&f(0.0), &[]) && all(&f(50.0), &[]) && !all(&f(500.0), &[]));
+        assert!(!all(&f(f32::NAN), &[]));
+        let clean = range(ValueType::F32, "", "100", true, true);
+        assert!(!clean(&f(0.0), &[]) && !clean(&f(1e-41), &[]) && !clean(&f(f32::NAN), &[]));
+        assert!(!clean(&f(f32::INFINITY), &[]));
+        assert!(clean(&f(-5000.0), &[]) && clean(&f(7.5), &[]) && !clean(&f(101.0), &[]));
+        // Whole numbers: one blank side, and zeros.
+        let ints = range(ValueType::I32, "10", "", false, true);
+        assert!(ints(&20i32.to_le_bytes(), &[]) && !ints(&5i32.to_le_bytes(), &[]));
+        let fixed = range(ValueType::I32, "-5", "5", false, true);
+        assert!(fixed(&3i32.to_le_bytes(), &[]) && !fixed(&0i32.to_le_bytes(), &[]));
     }
 }

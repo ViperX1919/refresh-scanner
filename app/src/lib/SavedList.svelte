@@ -17,7 +17,7 @@
   import SortHeader from './SortHeader.svelte';
   import { compareCells, nextOrder } from './sort';
   import { unlikely } from './outliers';
-  import { attempt, showError } from './toast.svelte';
+  import { attempt, showError, showNote } from './toast.svelte';
   import Unlikely from './Unlikely.svelte';
 
   let {
@@ -28,6 +28,7 @@
     boundKeys,
     jobs,
     onpointer,
+    oninspect,
     selected = $bindable([]),
   }: {
     entries: ListRow[];
@@ -41,6 +42,8 @@
     jobs: PointerJob[];
     /** Opens the pointer finder for an entry. */
     onpointer: (id: number) => void;
+    /** Opens the watcher or the memory view for an entry. */
+    oninspect: (id: number, tab: 'writes' | 'memory') => void;
     selected?: number[];
   } = $props();
 
@@ -162,6 +165,20 @@
     }
   }
 
+  let refinding = $state(false);
+  const lost = $derived(entries.filter((e) => e.stale && e.canRefind));
+
+  /** Looks for values whose address has gone by what lay around them. */
+  async function refind(ids: number[]) {
+    refinding = true;
+    try {
+      await attempt(async () => showNote(await api.listRefind(ids)));
+      await attempt(onchanged);
+    } finally {
+      refinding = false;
+    }
+  }
+
   function openMenu(event: MouseEvent, row?: ListRow) {
     // Text boxes keep their own menu.
     if (event.target instanceof HTMLInputElement && event.target.type !== 'checkbox') return;
@@ -183,10 +200,19 @@
           ...(rows.length === 1
             ? [
                 { label: 'Find a stable pointer', action: () => onpointer(rows[0].id) },
+                ...(rows[0].address
+                  ? [
+                      { label: 'What writes this…', action: () => oninspect(rows[0].id, 'writes') },
+                      { label: 'Memory around it…', action: () => oninspect(rows[0].id, 'memory') },
+                    ]
+                  : []),
                 // X sits just before Y, so one working pointer gives both.
                 { label: 'Add the value just before', hint: 'X from Y', action: () => beside(rows[0].id, -1) },
                 { label: 'Add the value just after', hint: 'Y from X', action: () => beside(rows[0].id, 1) },
               ]
+            : []),
+          ...(rows.some((r) => r.stale && r.canRefind)
+            ? [{ label: 'Find again by what is around it', action: () => refind(rows.map((r) => r.id)) }]
             : []),
           { label: 'Bind to keys…', action: onbind },
           { label: 'Delete', hint: 'Del', action: () => remove(rows.map((r) => r.id)) },
@@ -370,6 +396,16 @@
     >
       <Icon name="pointer" />Find pointer
     </button>
+    {#if lost.length}
+      <button
+        class="primary"
+        disabled={refinding}
+        title="These addresses no longer work. Searches the game's memory for what lay around each one"
+        onclick={() => refind(lost.map((e) => e.id))}
+      >
+        {refinding ? 'Searching…' : `Find again (${lost.length})`}
+      </button>
+    {/if}
     <button disabled={!attached} onclick={() => (adding = !adding)}><Icon name="plus" />Add address</button>
   </div>
 

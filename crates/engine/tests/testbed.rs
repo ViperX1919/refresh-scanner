@@ -191,6 +191,8 @@ fn between_scan_and_paging() {
         Compare::Between {
             min: "777000112".into(),
             max: "777000110".into(),
+            junk: false,
+            zeros: false,
         },
     );
     assert!(addresses(&scan).contains(&(bed.address("player") + 0x30)));
@@ -390,6 +392,8 @@ fn results_sort_by_value() {
     let between = Compare::Between {
         min: "500".into(),
         max: "6000".into(),
+        junk: false,
+        zeros: false,
     };
     let scan = first(&process, ValueType::I32, between);
     for descending in [false, true] {
@@ -430,6 +434,7 @@ fn keybinds_move_saved_values_while_held() {
             value_type,
             length,
             backups: Vec::new(),
+            surround: None,
         })
     };
     let x = add(player + 0x20, ValueType::F32, 4);
@@ -576,6 +581,7 @@ fn pointer_finder_survives_restarts() {
         value_type: ValueType::F32,
         length: 4,
         backups: Vec::new(),
+        surround: None,
     });
 
     let started = std::time::Instant::now();
@@ -677,6 +683,7 @@ fn a_neighbour_reaches_the_value_beside() {
         value_type: ValueType::F32,
         length: 4,
         backups: vec![real_chain(&game, &process)],
+        surround: None,
     };
     let y = x.neighbour(1);
     assert_eq!((y.name.as_str(), y.group.as_str()), ("Player Y", "pos"));
@@ -708,6 +715,7 @@ fn backups_outvote_a_broken_pointer() {
         value_type: ValueType::F32,
         length: 4,
         backups: vec![right.clone(), right.clone()],
+        surround: None,
     };
     assert_eq!(entry.resolve(&process, &modules), Some(target));
     // A tie goes to the best ranked.
@@ -809,4 +817,109 @@ fn ignored_results_stay_gone() {
         next(&mut scanner, &process, Compare::Unchanged);
         assert!(!addresses_contain(&scanner, health));
     }
+}
+
+#[test]
+fn flying_moves_the_position_the_way_the_camera_faces() {
+    use engine::fly::Flyer;
+    use std::collections::HashMap;
+
+    let game = Testbed::start();
+    let process = Process::open(game.child.id()).unwrap();
+    let modules = process.modules().unwrap();
+    let player = game.address("player");
+    // x and y are the testbed's own; the 16 spare bytes at +0x60 hold the rest.
+    let (x, y, z, yaw) = (player + 0x20, player + 0x24, player + 0x60, player + 0x64);
+    let write = |at, v: f32| process.write(at, &v.to_le_bytes()).unwrap();
+    let read = |at| f32::from_le_bytes(process.read_bytes(at, 4).unwrap().try_into().unwrap());
+    for (at, v) in [(x, 1.0), (y, 2.0), (z, 3.0), (yaw, 90.0)] {
+        write(at, v);
+    }
+
+    let mut table = Table::default();
+    let [ix, iy, iz, iyaw] = [x, y, z, yaw].map(|address| {
+        table.add(Entry {
+            id: 0,
+            name: String::new(),
+            group: String::new(),
+            location: Location::Absolute {
+                address,
+                session: process.session,
+            },
+            value_type: ValueType::F32,
+            length: 4,
+            backups: Vec::new(),
+            surround: None,
+        })
+    });
+    (table.fly.x, table.fly.y, table.fly.z) = (Some(ix), Some(iy), Some(iz));
+    table.fly.yaw = Some(iyaw);
+    // Three floats of "speed", in the spare bytes of the name.
+    let speed = player + 0x40;
+    for i in 0..3 {
+        write(speed + 4 * i, -14.0);
+    }
+    table.fly.velocity = Some(table.add(Entry {
+        id: 0,
+        name: String::new(),
+        group: String::new(),
+        location: Location::Absolute {
+            address: speed,
+            session: process.session,
+        },
+        value_type: ValueType::F32,
+        length: 4,
+        backups: Vec::new(),
+        surround: None,
+    }));
+    table.fly.speed = "10".into();
+
+    const W: u16 = 0x57;
+    const SHIFT: u16 = 0x10;
+    const SPACE: u16 = 0x20;
+    const F4: u16 = 0x73;
+    let mut flyer = Flyer::default();
+    let mut frozen = HashMap::new();
+    let mut tick = |flyer: &mut Flyer, down: &[u16]| {
+        flyer.tick(&process, &modules, &table, &mut frozen, 0.1, |vk| {
+            down.contains(&vk)
+        })
+    };
+
+    // Off: nothing moves.
+    tick(&mut flyer, &[W]);
+    assert_eq!(read(x), 1.0);
+    assert_eq!(read(speed + 4), -14.0);
+
+    assert!(tick(&mut flyer, &[F4]));
+    assert!(flyer.on());
+    assert!((0..3).all(|i| read(speed + 4 * i) == 0.0));
+    // Facing +x for one second at 10 per second.
+    for _ in 0..10 {
+        tick(&mut flyer, &[W]);
+    }
+    assert!((read(x) - 11.0).abs() < 0.001 && (read(z) - 3.0).abs() < 0.001);
+    tick(&mut flyer, &[SPACE, SHIFT]);
+    assert!((read(y) - 5.0).abs() < 0.001);
+
+    // What the game writes in between (gravity) is undone.
+    write(y, -50.0);
+    tick(&mut flyer, &[]);
+    assert!((read(y) - 5.0).abs() < 0.001);
+
+    // After losing focus it carries on from where the game has put the player.
+    flyer.release();
+    write(y, 20.0);
+    tick(&mut flyer, &[]);
+    assert_eq!(read(y), 20.0);
+
+    assert!(tick(&mut flyer, &[F4]));
+    write(y, 1.0);
+    tick(&mut flyer, &[]);
+    assert_eq!(read(y), 1.0);
+
+    // Removing an entry takes it out of flying, which then cannot switch on.
+    table.remove(&[iz]);
+    assert_eq!(table.fly.z, None);
+    assert!(!table.fly.ready());
 }

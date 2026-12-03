@@ -345,6 +345,7 @@ pub async fn pointer_add(app: Shared<'_>, id: u64, locations: Vec<Location>) -> 
                     name: format!("{} pointer", source.name),
                     location,
                     backups: Vec::new(),
+                    surround: None,
                     ..source.clone()
                 })
             })

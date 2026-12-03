@@ -1,9 +1,10 @@
-//! Runs the user's keybinds while the game is focused. The keys still reach the
-//! game as usual.
+//! Runs the user's keybinds and flying while the game is focused. The keys
+//! still reach the game as usual.
 
 use crate::state::{lock, App, List};
 use engine::binds::Group;
-use engine::input::{foreground_pid, is_down};
+use engine::fly::Fly;
+use engine::input::is_down;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,11 +25,16 @@ pub fn spawn(app: Arc<App>, handle: AppHandle) {
             let seconds = last.elapsed().min(MAX_STEP).as_secs_f64();
             last = Instant::now();
             let Ok(process) = app.process() else { continue };
-            if lock(&app.list).table.groups.is_empty() {
-                continue;
+            {
+                let list = lock(&app.list);
+                if list.table.groups.is_empty() && !list.table.fly.ready() {
+                    continue;
+                }
             }
-            if foreground_pid() != process.pid || !process.is_alive() {
-                lock(&app.list).runner.release();
+            if !process.has_focus() || !process.is_alive() {
+                let mut list = lock(&app.list);
+                list.runner.release();
+                list.flyer.release();
                 continue;
             }
             if listed
@@ -45,10 +51,14 @@ pub fn spawn(app: Arc<App>, handle: AppHandle) {
                 table,
                 frozen,
                 runner,
+                flyer,
                 ..
             } = &mut *list;
             if runner.tick(&process, &modules, table, frozen, seconds, is_down) {
                 let _ = handle.emit("binds-on", runner.on());
+            }
+            if flyer.tick(&process, &modules, table, frozen, seconds, is_down) {
+                let _ = handle.emit("fly-on", flyer.on());
             }
         }
     });
@@ -92,4 +102,42 @@ pub fn set_bind_on(app: State<Arc<App>>, id: u64, on: bool) -> Vec<u64> {
     let mut list = lock(&app.list);
     list.runner.set_on(id, on);
     list.runner.on()
+}
+
+#[derive(Serialize)]
+pub struct FlyState {
+    fly: Fly,
+    on: bool,
+}
+
+#[tauri::command]
+pub fn get_fly(app: State<Arc<App>>) -> FlyState {
+    let list = lock(&app.list);
+    FlyState {
+        fly: list.table.fly.clone(),
+        on: list.flyer.on(),
+    }
+}
+
+#[tauri::command]
+pub fn set_fly(app: State<Arc<App>>, fly: Fly) -> Result<FlyState, String> {
+    let mut list = lock(&app.list);
+    let path = list.path.clone().ok_or("Attach to a process first")?;
+    let on = list.flyer.on() && fly.ready();
+    // Setting it again also lets go of the position being held.
+    list.flyer.set_on(on);
+    list.table.fly = fly;
+    list.table.save(&path)?;
+    Ok(FlyState {
+        fly: list.table.fly.clone(),
+        on,
+    })
+}
+
+#[tauri::command]
+pub fn set_fly_on(app: State<Arc<App>>, on: bool) -> bool {
+    let mut list = lock(&app.list);
+    let on = on && list.table.fly.ready();
+    list.flyer.set_on(on);
+    on
 }

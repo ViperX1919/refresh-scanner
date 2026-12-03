@@ -19,6 +19,22 @@
     ),
   );
 
+  /** The biggest of the programs sharing a name; a virtual machine holding a game is. */
+  const largest = $derived.by(() => {
+    const best = new Map<string, number>();
+    const count = new Map<string, number>();
+    for (const p of processes) {
+      count.set(p.name, (count.get(p.name) ?? 0) + 1);
+      if (p.memory > (best.get(p.name) ?? 0)) best.set(p.name, p.memory);
+    }
+    return (p: ProcessInfo) => (count.get(p.name) ?? 0) > 1 && p.memory > 0 && p.memory === best.get(p.name);
+  });
+
+  function size(bytes: number) {
+    if (!bytes) return '';
+    return bytes >= 1 << 30 ? `${(bytes / 2 ** 30).toFixed(1)} GB` : `${Math.round(bytes / 2 ** 20)} MB`;
+  }
+
   const load = () => attempt(async () => (processes = await api.listProcesses()));
   onMount(() => void load());
 
@@ -47,12 +63,16 @@
     <label class="check"><input type="checkbox" bind:checked={windowedOnly} /> Only programs with a window</label>
     <div class="table-wrap">
       <table>
-        <thead><tr><th style="width: 38%">Process</th><th style="width: 14%">PID</th><th>Window</th></tr></thead>
+        <thead><tr><th style="width: 32%">Process</th><th style="width: 12%">PID</th><th style="width: 16%">Memory</th><th>Window</th></tr></thead>
         <tbody>
           {#each shown as p (p.pid)}
             <tr onclick={() => onpick(p.pid)}>
               <td>{p.name}</td>
               <td class="mono dim">{p.pid}</td>
+              <td class="mono dim" title="Memory in use">
+                {size(p.memory)}
+                {#if largest(p)}<span class="big" title="The biggest process of this name. A game running in an emulator is usually in this one.">largest</span>{/if}
+              </td>
               <td class="dim">{p.title ?? ''}</td>
             </tr>
           {/each}
@@ -68,4 +88,5 @@
   .tools input { flex: 1; }
   .check { padding-bottom: 8px; color: var(--dim); }
   tbody tr { cursor: pointer; }
+  .big { margin-left: 4px; padding: 0 5px; border-radius: 8px; background: var(--live); color: var(--on-live); font-size: 11px; }
 </style>

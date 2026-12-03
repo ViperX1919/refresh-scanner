@@ -4,13 +4,17 @@
   import {
     api,
     type BindState,
+    type FindEvent,
+    type FlyState,
     type ListRow,
     type PointerJob,
     type PointerRunning,
     type Status,
   } from './lib/api';
   import Contours from './lib/Contours.svelte';
+  import FlyMode from './lib/FlyMode.svelte';
   import Icon from './lib/Icon.svelte';
+  import Inspect from './lib/Inspect.svelte';
   import Keybinds from './lib/Keybinds.svelte';
   import PointerFinder from './lib/PointerFinder.svelte';
   import { attempt, toast } from './lib/toast.svelte';
@@ -24,6 +28,9 @@
   let scanner = $state<Scanner>();
 
   let selected = $state<number[]>([]);
+  /** The entry whose watcher or memory view is open. */
+  let inspecting = $state<{ id: number; tab: 'writes' | 'memory' } | null>(null);
+  const inspected = $derived(entries.find((e) => e.id === inspecting?.id));
   let binding = $state(false);
   let binds = $state<BindState>({ groups: [], on: [] });
   const active = $derived(binds.groups.filter((g) => binds.on.includes(g.id)));
@@ -43,10 +50,42 @@
 
   const turnBind = (id: number, on: boolean) => attempt(async () => (binds.on = await api.setBindOn(id, on)));
 
+  let flySetup = $state(false);
+  let fly = $state<FlyState | null>(null);
+
+  const refreshFly = () => attempt(async () => (fly = await api.getFly()));
+  /** The latest word from Auto find. */
+  let autoFind = $state<FindEvent | null>(null);
+  /** Bumped to show the Fly screen the settings Auto find has just saved. */
+  let flyShown = $state(0);
+
+  async function startFind() {
+    autoFind = { message: 'Starting…', done: false, saved: false };
+    if (!(await attempt(() => api.autoFindStart()))) autoFind = null;
+  }
+  const turnFly = (on: boolean) =>
+    attempt(async () => {
+      const now = await api.setFlyOn(on);
+      if (fly) fly.on = now;
+    });
+
   onMount(() => {
     // A toggle key was pressed in the game.
-    const off = listen<number[]>('binds-on', (e) => (binds.on = e.payload));
-    return () => void off.then((stop) => stop());
+    const offBinds = listen<number[]>('binds-on', (e) => (binds.on = e.payload));
+    const offFly = listen<boolean>('fly-on', (e) => fly && (fly.on = e.payload));
+    const offFind = listen<FindEvent>('autofind', async (e) => {
+      if (e.payload.saved) {
+        await attempt(refreshList);
+        await refreshFly();
+        flyShown += 1;
+      }
+      autoFind = e.payload;
+    });
+    return () => {
+      void offBinds.then((stop) => stop());
+      void offFly.then((stop) => stop());
+      void offFind.then((stop) => stop());
+    };
   });
 
   let jobs = $state<PointerJob[]>([]);
@@ -98,10 +137,12 @@
     const ok = await attempt(async () => {
       status = await api.attach(pid);
       if (status.name !== before) finding = null;
+      autoFind = null;
       scanner?.reset();
       selected = [];
       await refreshList();
       await refreshBinds();
+      await refreshFly();
     });
     if (ok) picking = false;
   }
@@ -177,6 +218,12 @@
         {group.name || 'Keys'} on{group.toggle ? ` · ${group.toggle.label}` : ''}
       </button>
     {/each}
+    {#if fly?.on}
+      <button class="live" title="Flying. Click to switch off." onclick={() => turnFly(false)}>
+        Flying{fly.fly.toggle ? ` · ${fly.fly.toggle.label}` : ''}
+      </button>
+    {/if}
+    <button disabled={!status} onclick={() => (flySetup = true)}><Icon name="fly" />Fly</button>
     <button disabled={!status} onclick={() => (binding = true)}><Icon name="keys" />Keybinds</button>
   </header>
 
@@ -195,6 +242,7 @@
       {boundKeys}
       {jobs}
       onpointer={findPointer}
+      oninspect={(id, tab) => (inspecting = { id, tab })}
       attached={!!status?.alive}
       onchanged={refreshList}
       onbind={() => (binding = true)}
@@ -211,6 +259,21 @@
     onsaved={refreshBinds}
     onclose={() => (binding = false)}
   />
+{/if}
+
+{#if flySetup && fly}
+  {#key flyShown}
+    <FlyMode
+      {entries}
+      initial={fly.fly}
+      on={fly.on}
+      {autoFind}
+      onfind={startFind}
+      onturn={turnFly}
+      onsaved={(state) => (fly = state)}
+      onclose={() => (flySetup = false)}
+    />
+  {/key}
 {/if}
 
 {#if found}
@@ -232,6 +295,20 @@
         finding = null;
       }}
       onclose={() => (finding = null)}
+    />
+  {/key}
+{/if}
+
+{#if inspecting && inspected?.address}
+  <!-- Keyed by id, so the address it watches is the one it was opened on. -->
+  {#key inspecting.id}
+    <Inspect
+      address={inspected.address}
+      name={inspected.name}
+      valueType={inspected.valueType}
+      tab={inspecting.tab}
+      onadded={refreshList}
+      onclose={() => (inspecting = null)}
     />
   {/key}
 {/if}

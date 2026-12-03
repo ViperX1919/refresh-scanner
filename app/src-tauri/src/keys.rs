@@ -63,9 +63,9 @@ pub fn spawn_watcher(app: Arc<App>, handle: AppHandle) {
         let mut shown = None;
         loop {
             std::thread::sleep(POLL);
-            let game = lock(&app.process).as_ref().map(|p| p.pid);
+            let game = lock(&app.process).clone();
             let focused = foreground_pid();
-            let in_game = game == Some(focused);
+            let in_game = game.is_some_and(|p| p.has_focus());
 
             let auto_keys = lock(&app.controls.auto_keys).clone();
             if let Some(keys) = auto_keys {
@@ -154,8 +154,8 @@ pub async fn start_auto(
 
 /// Presses one movement key briefly, if the game has focus.
 fn take_step(app: &App, key: Key) -> bool {
-    let game = lock(&app.process).as_ref().map(|p| p.pid);
-    if game != Some(foreground_pid()) {
+    let game = lock(&app.process).clone();
+    if !game.is_some_and(|p| p.has_focus()) {
         return false;
     }
     {

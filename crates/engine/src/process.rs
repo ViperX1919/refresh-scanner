@@ -21,6 +21,9 @@ pub struct ProcessInfo {
     pub name: String,
     /// Title of a visible top-level window, if the process has one.
     pub title: Option<String>,
+    /// Memory in use (the working set), in bytes. A virtual machine, which
+    /// holds a game's memory, is the biggest process of its name. 0 if unknown.
+    pub memory: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -88,10 +91,63 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> i32 {
     1
 }
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(
+        class: u32,
+        buffer: *mut c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+}
+
+/// Memory in use (the working set) of every process, by pid. It is read from
+/// one system-wide list, so no process is opened: some games take a handle on
+/// themselves for an attack.
+fn memory_in_use() -> HashMap<u32, u64> {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const PID: usize = 80;
+    const WORKING_SET: usize = 144;
+    let mut buffer = vec![0u8; 1 << 20];
+    for _ in 0..8 {
+        let mut needed = 0u32;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut needed,
+            )
+        };
+        // STATUS_INFO_LENGTH_MISMATCH: the list grew; try with room to spare.
+        if status as u32 == 0xC000_0004 {
+            buffer.resize(needed as usize + (64 << 10), 0);
+            continue;
+        }
+        if status < 0 {
+            break;
+        }
+        let word = |at: usize| u64::from_le_bytes(buffer[at..at + 8].try_into().unwrap());
+        let mut out = HashMap::new();
+        let mut at = 0usize;
+        while at + WORKING_SET + 8 <= buffer.len() {
+            out.insert(word(at + PID) as u32, word(at + WORKING_SET));
+            let next = u32::from_le_bytes(buffer[at..at + 4].try_into().unwrap()) as usize;
+            if next == 0 {
+                break;
+            }
+            at += next;
+        }
+        return out;
+    }
+    HashMap::new()
+}
+
 /// All processes, those with a visible window first.
 pub fn list_processes() -> Result<Vec<ProcessInfo>> {
     let mut titles: HashMap<u32, String> = HashMap::new();
     unsafe { EnumWindows(Some(collect_window), &mut titles as *mut _ as LPARAM) };
+    let memory = memory_in_use();
 
     let snap = Snapshot::new(TH32CS_SNAPPROCESS, 0)?;
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
@@ -105,6 +161,7 @@ pub fn list_processes() -> Result<Vec<ProcessInfo>> {
                 pid,
                 name: wide_to_string(&entry.szExeFile),
                 title: titles.get(&pid).cloned(),
+                memory: memory.get(&pid).copied().unwrap_or(0),
             });
         }
         ok = unsafe { Process32NextW(snap.0, &mut entry) };
@@ -121,6 +178,8 @@ pub struct Process {
     pub pointer_size: u8,
     /// Start time of the process. Identifies one run of a game, even if a pid is reused.
     pub session: u64,
+    /// Whether it owns a visible window, and when that was last looked up.
+    windowed: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 // SAFETY: a process handle may be used from any thread.
@@ -164,7 +223,48 @@ impl Process {
             name,
             pointer_size: if wow64 != 0 { 4 } else { 8 },
             session,
+            windowed: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Whether the player is using this program: its window has focus. A game
+    /// in an emulator or virtual machine has no window of its own (the window
+    /// belongs to the program that runs it), so for such a process any other
+    /// program in front counts.
+    pub fn has_focus(&self) -> bool {
+        let front = crate::input::foreground_pid();
+        front == self.pid || (front != 0 && front != std::process::id() && !self.owns_window())
+    }
+
+    /// Looked up at most once a second, as enumerating windows is not free.
+    fn owns_window(&self) -> bool {
+        let mut cached = self.windowed.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, owns)) = *cached {
+            if at.elapsed() < std::time::Duration::from_secs(1) {
+                return owns;
+            }
+        }
+        struct Search {
+            pid: u32,
+            found: bool,
+        }
+        unsafe extern "system" fn each(window: HWND, param: LPARAM) -> i32 {
+            let search = &mut *(param as *mut Search);
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, &mut pid);
+            if pid == search.pid && IsWindowVisible(window) != 0 {
+                search.found = true;
+                return 0;
+            }
+            1
+        }
+        let mut search = Search {
+            pid: self.pid,
+            found: false,
+        };
+        unsafe { EnumWindows(Some(each), &mut search as *mut Search as LPARAM) };
+        *cached = Some((std::time::Instant::now(), search.found));
+        search.found
     }
 
     pub fn is_alive(&self) -> bool {
@@ -238,6 +338,21 @@ impl Process {
         out
     }
 
+    /// Whether the memory at `addr` is a shared section, which is how a virtual
+    /// machine's RAM is held.
+    pub fn is_mapped(&self, addr: u64) -> bool {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe {
+            VirtualQueryEx(
+                self.handle,
+                addr as usize as *const c_void,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        n != 0 && info.State == MEM_COMMIT && info.Type == MEM_MAPPED
+    }
+
     /// Reads exactly `buf.len()` bytes or fails.
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
         let mut got = 0usize;
@@ -302,5 +417,20 @@ impl Process {
                 std::io::Error::last_os_error()
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_use_is_read_without_opening_processes() {
+        let sizes = memory_in_use();
+        let mine = sizes[&std::process::id()];
+        assert!(mine > (1 << 20) && mine < (64 << 30), "{mine}");
+        let listed = list_processes().unwrap();
+        // This test process is left out of the list; others carry a size.
+        assert!(listed.iter().filter(|p| p.memory > 0).count() > 5);
     }
 }

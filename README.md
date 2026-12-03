@@ -65,6 +65,10 @@ the game proves a pointer.
 - **Keybinds:** hold a key in the game to raise or lower saved values (move left
   and right with A and D, for instance), with a key that switches the set on and
   off.
+- **Fly:** move wherever you are looking, with a key to switch it on and off.
+  **Auto find** gets your camera angle for it by moving the mouse while you
+  watch. In Unity (Mono) games it then follows the game's own objects straight
+  to your position; elsewhere it walks and scans for it.
 - **Hotkeys:** F6 increased, F7 decreased, F8 unchanged, F9 changed. Rebindable.
 
 ## Solo and offline games only

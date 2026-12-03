@@ -1,7 +1,9 @@
 //! The saved address list, stored per game.
 
 use crate::binds::Group;
+use crate::fly::Fly;
 use crate::process::{Module, Process};
+use crate::surround::Surround;
 use crate::value::ValueType;
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -124,6 +126,9 @@ pub struct Entry {
     /// Other pointers to the same value, found by the pointer finder.
     #[serde(default)]
     pub backups: Vec<Location>,
+    /// What lies around the value, to find it again once its address has changed.
+    #[serde(default)]
+    pub surround: Option<Surround>,
 }
 
 impl Entry {
@@ -158,12 +163,22 @@ impl Entry {
             value_type: self.value_type,
             length: self.length,
             backups: self.backups.iter().map(|l| l.shifted(delta)).collect(),
+            surround: None,
         }
     }
 
     /// Where the value is now. With backups, the address most of them agree on
     /// wins, so one pointer going wrong does not matter.
     pub fn resolve(&self, process: &Process, modules: &[Module]) -> Option<u64> {
+        let address = self.resolve_location(process, modules)?;
+        // In a virtual machine an address can be reused by something else.
+        match &self.surround {
+            Some(s) if s.verify && !s.holds(process, address) => None,
+            _ => Some(address),
+        }
+    }
+
+    fn resolve_location(&self, process: &Process, modules: &[Module]) -> Option<u64> {
         if self.backups.is_empty() {
             return self.location.resolve(process, modules);
         }
@@ -188,6 +203,8 @@ pub struct Table {
     /// Keybinds that act on the entries.
     #[serde(default)]
     pub groups: Vec<Group>,
+    #[serde(default)]
+    pub fly: Fly,
 }
 
 impl Table {
@@ -235,9 +252,10 @@ impl Table {
         self.next_id
     }
 
-    /// Also takes the entries out of any keybinds.
+    /// Also takes the entries out of any keybinds and flying.
     pub fn remove(&mut self, ids: &[u64]) {
         self.entries.retain(|e| !ids.contains(&e.id));
+        self.fly.forget(ids);
         for bind in self.groups.iter_mut().flat_map(|g| &mut g.binds) {
             bind.targets.retain(|id| !ids.contains(id));
         }
